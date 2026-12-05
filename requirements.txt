@@ -1,0 +1,4 @@
+PySide6>=6.7,<7
+bleak>=1.1,<2
+pyserial>=3.5,<4
+PyInstaller>=6.10,<7

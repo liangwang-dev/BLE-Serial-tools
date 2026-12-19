@@ -1,14 +1,24 @@
 from __future__ import annotations
 
 import json
+import socket
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from app.ble.models import DeviceInfo
-from app.core.data_utils import bytes_to_hex, parse_payload
+from app.core.data_utils import (
+    DISPLAY_BOTH,
+    DISPLAY_HEX,
+    DISPLAY_TEXT,
+    bytes_to_hex,
+    format_payload,
+    parse_payload,
+)
 from app.core.device_filter import matches_name_filter
+from app.core.network_utils import is_ip_address, local_ipv4_addresses
 from app.core.traffic_logger import TrafficLogger
 
 
@@ -30,6 +40,14 @@ class DataUtilsTests(unittest.TestCase):
     def test_hex_preview(self) -> None:
         self.assertEqual(bytes_to_hex(b"\xaa\xbb"), "AA BB")
 
+    def test_format_payload_display_formats(self) -> None:
+        self.assertEqual(format_payload("你".encode(), DISPLAY_HEX), "E4 BD A0  (3 字节)")
+        self.assertEqual(format_payload(b"", DISPLAY_HEX), "(空)  (0 字节)")
+        self.assertEqual(format_payload("你".encode(), DISPLAY_TEXT), "你")
+        self.assertEqual(format_payload(b"", DISPLAY_TEXT), "(空)")
+        self.assertEqual(format_payload(b"\xff", DISPLAY_TEXT), "\\xff")
+        self.assertEqual(format_payload(b"hi\r\n\xff", DISPLAY_BOTH), "68 69 0D 0A FF  (5 字节)  |  hi..\\xff")
+
 
 class DeviceFilterTests(unittest.TestCase):
     def test_filter_is_case_insensitive_and_sorts_signal(self) -> None:
@@ -40,6 +58,39 @@ class DeviceFilterTests(unittest.TestCase):
         ]
         result = matches_name_filter(devices, "SENSOR")
         self.assertEqual([device.address for device in result], ["2", "1"])
+
+
+class NetworkUtilsTests(unittest.TestCase):
+    def test_is_ip_address(self) -> None:
+        self.assertTrue(is_ip_address("192.168.1.20"))
+        self.assertTrue(is_ip_address("::1"))
+        self.assertFalse(is_ip_address("192.168.1"))
+        self.assertFalse(is_ip_address("localhost"))
+
+    def test_local_addresses_prefer_default_route_and_skip_loopback(self) -> None:
+        probe = SimpleNamespace(
+            connect=Mock(),
+            getsockname=lambda: ("192.168.3.6", 0),
+            close=Mock(),
+        )
+        infos = [
+            (socket.AF_INET, socket.SOCK_DGRAM, 0, "", ("127.0.0.1", 0)),
+            (socket.AF_INET, socket.SOCK_DGRAM, 0, "", ("192.168.3.6", 0)),
+            (socket.AF_INET, socket.SOCK_DGRAM, 0, "", ("10.1.2.3", 0)),
+        ]
+        with patch("app.core.network_utils.socket.socket", return_value=probe), patch(
+            "app.core.network_utils.socket.getaddrinfo", return_value=infos
+        ):
+            self.assertEqual(local_ipv4_addresses(), ["192.168.3.6", "10.1.2.3"])
+        probe.connect.assert_called_once_with(("8.8.8.8", 80))
+        probe.close.assert_called_once()
+
+    def test_local_addresses_survive_missing_network(self) -> None:
+        probe = SimpleNamespace(connect=Mock(side_effect=OSError("offline")), getsockname=Mock(), close=Mock())
+        with patch("app.core.network_utils.socket.socket", return_value=probe), patch(
+            "app.core.network_utils.socket.getaddrinfo", side_effect=socket.gaierror
+        ):
+            self.assertEqual(local_ipv4_addresses(), [])
 
 
 class TrafficLoggerTests(unittest.TestCase):

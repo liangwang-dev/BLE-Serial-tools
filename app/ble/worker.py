@@ -30,8 +30,11 @@ class BleWorker(TransportWorker):
 
     def run(self) -> None:
         async def main() -> None:
-            self._loop = asyncio.get_running_loop()
             self._stop_event = asyncio.Event()
+            self._loop = asyncio.get_running_loop()
+            # stop() 可能先于事件循环启动被调用，那时没有事件可唤醒，需要在这里补上
+            if self._stopping:
+                self._stop_event.set()
             self.ready.emit()
             await self._stop_event.wait()
             if self._scan_task and not self._scan_task.done():

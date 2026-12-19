@@ -64,7 +64,7 @@ class SerialWorkerTests(unittest.TestCase):
             worker._read_available()
         self.assertEqual(connected, [(True, "COM3", "COM3")])
         self.assertEqual(writes[0][3], b"AB")
-        self.assertEqual(reads[0][1], b"OK")
+        self.assertEqual(reads[0], ("SERIAL", b"OK", "read"))
 
     def test_partial_write_retries_until_all_bytes_are_sent(self) -> None:
         worker = SerialWorker(TrafficLogger())

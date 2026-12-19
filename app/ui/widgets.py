@@ -99,7 +99,7 @@ class LogoBadge(QFrame):
     def __init__(self, icon_path: str | Path, parent=None) -> None:
         super().__init__(parent)
         self.setFixedSize(42, 42)
-        self.setProperty("brandBadge", True)
+        self.setObjectName("brandBadge")
         self._icon = QIcon(str(icon_path))
 
     def paintEvent(self, event: QPaintEvent) -> None:
@@ -119,7 +119,7 @@ class DeviceCard(QFrame):
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.setProperty("deviceCard", True)
+        self.setObjectName("deviceCard")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(13, 10, 13, 10)
         layout.setSpacing(4)

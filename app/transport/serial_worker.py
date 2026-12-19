@@ -143,7 +143,7 @@ class SerialWorker(TransportWorker):
                 data = bytes(self._serial.read(waiting))
                 if data:
                     self._log_traffic("RX", "SERIAL", data, "read")
-                    self.value_updated.emit("SERIAL", data, "serial")
+                    self.value_updated.emit("SERIAL", data, "read")
         except Exception as exc:
             self.error.emit(f"串口接收失败：{exc}")
             self._disconnect()

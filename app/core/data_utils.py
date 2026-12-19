@@ -36,6 +36,23 @@ def bytes_to_hex(data: bytes) -> str:
     return data.hex(" ").upper()
 
 
+DISPLAY_HEX = "十六进制"
+DISPLAY_TEXT = "UTF-8 文本"
+DISPLAY_BOTH = "十六进制 + 文本"
+DISPLAY_FORMATS = (DISPLAY_HEX, DISPLAY_TEXT, DISPLAY_BOTH)
+
+
+def format_payload(data: bytes, display_format: str) -> str:
+    if display_format == DISPLAY_TEXT:
+        return data.decode("utf-8", errors="backslashreplace") or "(空)"
+    text = f"{bytes_to_hex(data) or '(空)'}  ({len(data)} 字节)"
+    if display_format == DISPLAY_BOTH:
+        decoded = data.decode("utf-8", errors="backslashreplace")
+        printable = "".join(char if char.isprintable() or char == " " else "." for char in decoded)
+        text += f"  |  {printable}"
+    return text
+
+
 def bytes_to_preview(data: bytes, limit: int = 80) -> str:
     hex_text = bytes_to_hex(data)
     if len(hex_text) > limit:

@@ -1,10 +1,11 @@
 QWidget {
-    background: #0b1220;
+    background: transparent;
     color: #e5edf8;
     font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
     font-size: 13px;
 }
-QMainWindow, QWidget#root { background: #0b1220; }
+/* 背景只画在窗口和面板上。写在通用的 QWidget 上时，每个标签和容器都会带出一块更深的底色 */
+QMainWindow, QWidget#root, QDialog { background: #0b1220; }
 QFrame#sidebar { background: #111a2c; border-right: 1px solid #223047; }
 QLabel#brandName { color: #ffffff; font-size: 21px; font-weight: 700; }
 QLabel#brandSubtitle, QLabel#muted { color: #8292ab; font-size: 12px; }
@@ -24,6 +25,7 @@ QLineEdit, QComboBox, QTextEdit, QPlainTextEdit, QSpinBox {
 }
 QLineEdit:focus, QComboBox:focus, QTextEdit:focus { border: 1px solid #3b82f6; }
 QComboBox::drop-down { border: none; width: 24px; }
+QComboBox QLineEdit { background: transparent; border: none; padding: 0; }
 QSpinBox#consoleFontSize { padding: 4px 6px; }
 QComboBox QAbstractItemView {
     background: #172238;
@@ -57,7 +59,7 @@ QListWidget {
 QListWidget::item { background: transparent; border: none; padding: 3px 0; }
 QListWidget::item:selected { background: transparent; }
 QFrame#deviceCard { background: #162238; border: 1px solid #263752; border-radius: 10px; }
-QListWidget::item:selected QFrame#deviceCard { background: #172f52; border: 1px solid #3b82f6; }
+QFrame#deviceCard[selected="true"] { background: #172f52; border: 1px solid #3b82f6; }
 QLabel#deviceName { color: #eaf2ff; font-size: 13px; font-weight: 600; }
 QLabel#deviceAddress { color: #8497b4; font-size: 11px; }
 QLabel#deviceSignal { color: #647891; font-size: 11px; }
@@ -66,7 +68,7 @@ QFrame#panel, QFrame#connectionCard {
     border: 1px solid #233149;
     border-radius: 12px;
 }
-QFrame#modeBar, QFrame#serialConfig, QFrame#serialInfo {
+QFrame#modeBar, QFrame#configPanel, QFrame#statusPanel {
     background: #111a2c;
     border: 1px solid #233149;
     border-radius: 10px;

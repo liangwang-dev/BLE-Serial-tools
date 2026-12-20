@@ -330,23 +330,40 @@ class _TcpServerSession(_Session):
         if target:
             if target not in self._clients:
                 raise RuntimeError("目标客户端已断开")
-            candidates = [(target, self._clients[target][1])]
+            clients = [(target, self._clients[target][1])]
         else:
-            candidates = [(peer, writer) for peer, (_reader, writer) in self._clients.items()]
-        if not candidates:
-            raise RuntimeError("没有已连接的客户端")
-        delivered = 0
-        for _peer, writer in candidates:
-            try:
-                await _write_all(writer, data)
-                delivered += 1
-            except asyncio.TimeoutError:
-                raise
-            except (ConnectionError, OSError):
-                continue
+            if not self._clients:
+                raise RuntimeError("没有已连接的客户端")
+            clients = [(peer, writer) for peer, (_reader, writer) in self._clients.items()]
+        # 同时发给每一台：其中一台不读数据或已经断开，不能拖住其余的，更不能让它们收不到
+        results = await asyncio.gather(*(_write_all(writer, data) for _peer, writer in clients), return_exceptions=True)
+        failures = [(peer, result) for (peer, _writer), result in zip(clients, results) if result is not None]
+        for _peer, failure in failures:
+            if isinstance(failure, asyncio.CancelledError):
+                raise failure
+        if not failures:
+            return target or ALL_CLIENTS
+        delivered = len(clients) - len(failures)
         if not delivered:
+            # 一台都没发出去：优先提示超时（对方还连着，只是没读），其余按原来的方式报
+            timeouts = [failure for _peer, failure in failures if isinstance(failure, asyncio.TimeoutError)]
+            if timeouts:
+                raise timeouts[0]
+            others = [failure for _peer, failure in failures if not isinstance(failure, (ConnectionError, OSError))]
+            if others:
+                raise others[0]
             raise RuntimeError("数据未能发出：客户端均已断开")
+        details = "、".join(f"{peer}（{_describe_send_failure(failure)}）" for peer, failure in failures)
+        self._worker.error.emit(f"已发给 {delivered} 台客户端，{len(failures)} 台未送达：{details}")
         return target or ALL_CLIENTS
+
+
+def _describe_send_failure(failure: BaseException) -> str:
+    if isinstance(failure, asyncio.TimeoutError):
+        return "没有读取数据"
+    if isinstance(failure, (ConnectionError, OSError)):
+        return "已断开"
+    return str(failure)
 
 
 class _UdpProtocol(asyncio.DatagramProtocol):

@@ -3,8 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QEasingCurve, QPropertyAnimation, QRectF, QSize, Qt, Property, Signal
-from PySide6.QtGui import QColor, QFontMetrics, QIcon, QPainter, QPaintEvent, QResizeEvent
+from PySide6.QtGui import QColor, QFocusEvent, QFontMetrics, QIcon, QPainter, QPaintEvent, QResizeEvent
 from PySide6.QtWidgets import QAbstractButton, QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget
+
+# 只有键盘把焦点移进来（Tab / Shift+Tab / 助记键）才显示焦点圈，和按钮、复选框的行为一致；
+# 鼠标点进来的焦点不画，否则点过的开关会一直带着蓝圈，像被额外选中了一样
+KEYBOARD_FOCUS_REASONS = frozenset((Qt.TabFocusReason, Qt.BacktabFocusReason, Qt.ShortcutFocusReason))
 
 
 class FittingScrollArea(QScrollArea):
@@ -68,6 +72,7 @@ class ToggleSwitch(QAbstractButton):
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
+        self._focus_ring_visible = False
         self._knob_position = 0.0
         self._animation = QPropertyAnimation(self, b"knob_position", self)
         self._animation.setDuration(140)
@@ -101,6 +106,27 @@ class ToggleSwitch(QAbstractButton):
         self._animation.setEndValue(target)
         self._animation.start()
 
+    def checkStateSet(self) -> None:
+        # 代码直接改选中状态时也挪滑块。鼠标点击那一路由 toggled 信号负责，这里管不到它；
+        # 但调用方屏蔽着信号改状态时（例如日志写入失败后自动关闭），信号发不出来，只能靠这里
+        super().checkStateSet()
+        self._animate_to_state(self.isChecked())
+
+    def focusInEvent(self, event: QFocusEvent) -> None:
+        super().focusInEvent(event)
+        # 窗口切回前台时焦点其实没有移动，保持原来的状态
+        if event.reason() != Qt.ActiveWindowFocusReason:
+            self._focus_ring_visible = event.reason() in KEYBOARD_FOCUS_REASONS
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self.update()  # 悬停颜色靠 underMouse() 判断，但 Qt 不会因为鼠标进出而重绘
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self.update()
+
     def setText(self, text: str) -> None:
         super().setText(text)
         self.updateGeometry()
@@ -108,17 +134,19 @@ class ToggleSwitch(QAbstractButton):
     def sizeHint(self):
         metrics = QFontMetrics(self.font())
         return QSize(
-            metrics.horizontalAdvance(self.text()) + 58,
+            metrics.horizontalAdvance(self.text()) + 60,
             max(28, metrics.height() + 8),
         )
 
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
+        # 轨道左侧留 2px 给焦点圈：贴着控件边缘画，左半边会被裁掉
+        track_x = 2
         track_width = 40
         track_height = 22
         track_y = (self.height() - track_height) / 2
-        track = QRectF(0, track_y, track_width, track_height)
+        track = QRectF(track_x, track_y, track_width, track_height)
         if self.isChecked():
             track_color = QColor("#2563eb")
         else:
@@ -132,18 +160,19 @@ class ToggleSwitch(QAbstractButton):
         painter.drawRoundedRect(track, track_height / 2, track_height / 2)
 
         knob_size = 16
-        knob_x = 3 + self._knob_position * (track_width - knob_size - 6)
+        knob_x = track_x + 3 + self._knob_position * (track_width - knob_size - 6)
         knob = QRectF(knob_x, track_y + 3, knob_size, knob_size)
         painter.setBrush(QColor("#ffffff") if self.isEnabled() else QColor("#64748b"))
         painter.drawRoundedRect(knob, knob_size / 2, knob_size / 2)
 
-        if self.hasFocus():
+        if self.hasFocus() and self._focus_ring_visible:
             painter.setPen(QColor("#60a5fa"))
             painter.setBrush(Qt.NoBrush)
             painter.drawRoundedRect(track.adjusted(-2, -2, 2, 2), 13, 13)
 
         painter.setPen(QColor("#c4d2e6") if self.isEnabled() else QColor("#5c6e88"))
-        text_rect = QRectF(50, 0, max(0, self.width() - 50), self.height())
+        text_x = track_x + 50
+        text_rect = QRectF(text_x, 0, max(0, self.width() - text_x), self.height())
         painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, self.text())
 
 
@@ -172,6 +201,9 @@ class DeviceCard(QFrame):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("deviceCard")
+        # 样式表按 selected 属性高亮；先给个初值，外面比较时不用区分“没设置”和 False
+        self.setProperty("selected", False)
+        self._status_text = status_text
         layout = QVBoxLayout(self)
         layout.setContentsMargins(13, 10, 13, 10)
         layout.setSpacing(4)
@@ -180,18 +212,28 @@ class DeviceCard(QFrame):
         title_layout = QVBoxLayout(title_row)
         title_layout.setContentsMargins(0, 0, 0, 0)
         title_layout.setSpacing(2)
-        title = QLabel(name)
-        title.setObjectName("deviceName")
-        title.setWordWrap(False)
-        address_label = QLabel(address)
-        address_label.setObjectName("deviceAddress")
-        address_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        title_layout.addWidget(title)
-        title_layout.addWidget(address_label)
+        self.name_label = QLabel(name)
+        self.name_label.setObjectName("deviceName")
+        self.name_label.setWordWrap(False)
+        self.address_label = QLabel(address)
+        self.address_label.setObjectName("deviceAddress")
+        self.address_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        title_layout.addWidget(self.name_label)
+        title_layout.addWidget(self.address_label)
         layout.addWidget(title_row)
 
-        signal = status_text if status_text is not None else "无信号" if rssi is None else f"{rssi} dBm"
-        self.signal_label = QLabel(signal)
+        self.signal_label = QLabel(self._signal_text(rssi))
         self.signal_label.setObjectName("deviceSignal")
         self.signal_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         layout.addWidget(self.signal_label)
+
+    def update_device(self, name: str, address: str, rssi: int | None) -> None:
+        """扫描时同一台设备会反复出现：只改卡片上的文字，不重建卡片。"""
+        self.name_label.setText(name)
+        self.address_label.setText(address)
+        self.signal_label.setText(self._signal_text(rssi))
+
+    def _signal_text(self, rssi: int | None) -> str:
+        if self._status_text is not None:
+            return self._status_text
+        return "无信号" if rssi is None else f"{rssi} dBm"

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import contextlib
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -110,6 +112,53 @@ class SerialWorkerTests(unittest.TestCase):
             worker._connect("COM3", {"baudrate": 9600, "bytesize": 8, "parity": "N", "stopbits": 1})
         self.assertEqual(serial_class.call_count, 1)
         self.assertEqual(len(connected), 1)
+
+    def test_idle_thread_waits_for_commands_instead_of_polling(self) -> None:
+        worker = SerialWorker(TrafficLogger())
+        polls = []
+        worker._read_available = lambda: polls.append(1)
+        thread = threading.Thread(target=worker.run, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(worker.stop)
+        time.sleep(0.3)
+        worker.stop()
+        thread.join(2)
+        # 没打开串口时只在启动时检查过一次，之后一直等着指令，不空转
+        self.assertEqual(polls, [1])
+        self.assertFalse(thread.is_alive())
+
+    def test_open_port_is_still_polled_for_incoming_data(self) -> None:
+        # 这里没有 Qt 事件循环，线程里发出的信号送不到外面，所以直接看假串口上的动静
+        fake = FakeSerial()
+        opened = threading.Event()
+        original_reset = fake.reset_input_buffer
+        fake.reset_input_buffer = lambda: (original_reset(), opened.set())
+        worker = SerialWorker(TrafficLogger())
+        polls = []
+        original_read = worker._read_available
+        worker._read_available = lambda: (polls.append(1), original_read())
+
+        def wait_until(condition) -> bool:
+            deadline = time.monotonic() + 2
+            while not condition() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return bool(condition())
+
+        with patch("app.transport.serial_worker.serial.Serial", return_value=fake):
+            thread = threading.Thread(target=worker.run, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join, 2)
+            self.addCleanup(worker.stop)
+            worker.connect_device("COM3", {"baudrate": 115200, "bytesize": 8, "parity": "N", "stopbits": 1})
+            self.assertTrue(opened.wait(2))
+            # 打开之后对端才发来数据：后台线程要自己定时回来收，不需要外面再催；收完也继续轮询
+            fake.read_data = b"OK"
+            fake.in_waiting = 2
+            self.assertTrue(wait_until(lambda: fake.read_data == b""))
+            before = len(polls)
+            self.assertTrue(wait_until(lambda: len(polls) > before + 2))
+            worker.stop()
 
 
 class SerialChunkedWriteTests(unittest.TestCase):

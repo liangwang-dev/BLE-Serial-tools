@@ -25,7 +25,9 @@ from app.core.traffic_logger import TrafficLogger
 class DataUtilsTests(unittest.TestCase):
     def test_hex_formats(self) -> None:
         expected = bytes.fromhex("AABBCC01")
-        for value in ("AA BB CC 01", "aa-bb-cc-01", "AA,BB,CC,01", "0xAA 0xBB 0xCC 0x01", "AABBCC01"):
+        for value in (
+            "AA BB CC 01", "aa-bb-cc-01", "AA,BB,CC,01", "0xAA 0xBB 0xCC 0x01", "AABBCC01", "AA，BB：CC；01",
+        ):
             with self.subTest(value=value):
                 self.assertEqual(parse_payload(value, "十六进制"), expected)
 
@@ -48,6 +50,11 @@ class DataUtilsTests(unittest.TestCase):
         self.assertEqual(format_payload(b"\xff", DISPLAY_TEXT), "\\xff")
         self.assertEqual(format_payload(b"hi\r\n\xff", DISPLAY_BOTH), "68 69 0D 0A FF  (5 字节)  |  hi..\\xff")
 
+    def test_text_display_keeps_control_characters_visible(self) -> None:
+        # 监视器按 HTML 渲染，原始的换行会丢：写成转义形式才看得出收到的是回车换行
+        self.assertEqual(format_payload(b"AT+RST\r\n\tok", DISPLAY_TEXT), "AT+RST\\r\\n\\tok")
+        self.assertEqual(format_payload(b"\x1b[0m", DISPLAY_TEXT), "\\x1b[0m")
+
 
 class DeviceFilterTests(unittest.TestCase):
     def test_filter_is_case_insensitive_and_sorts_signal(self) -> None:
@@ -58,6 +65,12 @@ class DeviceFilterTests(unittest.TestCase):
         ]
         result = matches_name_filter(devices, "SENSOR")
         self.assertEqual([device.address for device in result], ["2", "1"])
+
+    def test_filter_can_keep_the_given_order(self) -> None:
+        # 扫描期间不按信号排序：信号一直在变，跟着排的话列表会在鼠标底下跳动
+        devices = [DeviceInfo("1", "Sensor-A", -80), DeviceInfo("2", "sensor-b", -40)]
+        result = matches_name_filter(devices, "sensor", sort_by_signal=False)
+        self.assertEqual([device.address for device in result], ["1", "2"])
 
 
 class NetworkUtilsTests(unittest.TestCase):

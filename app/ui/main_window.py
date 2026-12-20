@@ -732,6 +732,9 @@ class MainWindow(QMainWindow):
             self._selected_device = None
             self._refresh_device_list()
             self._update_connection_card()
+        else:
+            # 扫描期间列表按发现的先后排列，不跟着信号强度跳动；结束后再按信号强度排一次
+            self._refresh_device_list()
         self.scan_button.setText(self._spec.scanning_text if scanning else self._spec.scan_text)
         self._update_controls()
 
@@ -793,35 +796,64 @@ class MainWindow(QMainWindow):
             self._append_console(f"发送目标 {previous} 已断开，之后的数据将群发给其余客户端", "#fbbf24")
         self._refresh_device_list()
 
-    def _refresh_device_list(self) -> None:
-        selected_address = self._selected_device.address if self._selected_device else None
-        self.device_list.clear()
-        spec = self._spec
-        filtered = matches_name_filter(self._devices.values(), self.filter_input.text())
-        filtering = bool(self.filter_input.text().strip())
-        self.device_count.setText(
-            f"{len(filtered)} / {len(self._devices)} {spec.unit}" if filtering else f"{len(filtered)} {spec.unit}"
-        )
-        selected_item = None
-        for device in filtered:
-            item = QListWidgetItem()
-            item.setData(ROLE_ADDRESS, device.address)
-            item.setSizeHint(QSize(250, 82))
-            card = DeviceCard(
+    def _device_items(self) -> list[QListWidgetItem]:
+        return [self.device_list.item(row) for row in range(self.device_list.count())]
+
+    def _add_device_item(self, device: DeviceInfo) -> QListWidgetItem:
+        item = QListWidgetItem()
+        item.setData(ROLE_ADDRESS, device.address)
+        item.setSizeHint(QSize(250, 82))
+        self.device_list.addItem(item)
+        self.device_list.setItemWidget(
+            item,
+            DeviceCard(
                 device.display_name,
-                spec.peer_label or device.address,
+                self._spec.peer_label or device.address,
                 device.rssi,
-                status_text=spec.card_status,
-            )
-            self.device_list.addItem(item)
-            self.device_list.setItemWidget(item, card)
-            if device.address == selected_address:
-                selected_item = item
+                status_text=self._spec.card_status,
+            ),
+        )
+        return item
+
+    def _refresh_device_list(self) -> None:
+        """让列表跟上 _devices。
+
+        扫描时每个广播包都会走到这里，所以能复用的都不动：已有的设备只更新卡片上的文字，新发现的排在末尾，
+        滚动位置和选中项因此不会被打断；只有顺序必须变化时才整体重建。
+        """
+        spec = self._spec
+        filtering = bool(self.filter_input.text().strip())
+        # 扫描期间按发现的先后排列：信号强度一直在变，跟着排的话列表会在鼠标底下跳动
+        devices = matches_name_filter(self._devices.values(), self.filter_input.text(), sort_by_signal=not self._scanning)
+        self.device_count.setText(
+            f"{len(devices)} / {len(self._devices)} {spec.unit}" if filtering else f"{len(devices)} {spec.unit}"
+        )
+        selected_address = self._selected_device.address if self._selected_device else None
+        wanted = {device.address: device for device in devices}
+        shown = {item.data(ROLE_ADDRESS): item for item in self._device_items()}
+        for address, item in shown.items():
+            if address not in wanted:
+                self.device_list.takeItem(self.device_list.row(item))
+        for address, device in wanted.items():
+            item = shown.get(address)
+            if item is None:
+                self._add_device_item(device)
+            else:
+                card = self.device_list.itemWidget(item)
+                if card is not None:
+                    card.update_device(device.display_name, spec.peer_label or device.address, device.rssi)
+        if [item.data(ROLE_ADDRESS) for item in self._device_items()] != list(wanted):
+            self.device_list.clear()
+            for device in devices:
+                self._add_device_item(device)
+        # 网络模式的列表只在用户点击时选中。移除选中项或重建列表时，Qt 会把选中挪到相邻的一项，
+        # 那会让发送目标悄悄换到另一台设备上。
+        selected_item = next(
+            (item for item in self._device_items() if item.data(ROLE_ADDRESS) == selected_address), None
+        )
         if selected_item:
             self.device_list.setCurrentItem(selected_item)
-        elif self._spec.worker == "network":
-            # 网络模式的列表只在用户点击时选中：列表重建时 Qt 会自动选中第一项，
-            # 那会让发送目标悄悄换到另一台设备上。
+        elif spec.worker == "network":
             self.device_list.setCurrentRow(-1)
         self._sync_selection()
 
@@ -858,10 +890,10 @@ class MainWindow(QMainWindow):
 
     def _update_card_selection(self) -> None:
         """列表项的选中状态不会传给项内的卡片，这里同步到卡片属性上，样式表的高亮才会生效。"""
-        for row in range(self.device_list.count()):
-            item = self.device_list.item(row)
+        for item in self._device_items():
             card = self.device_list.itemWidget(item)
-            if card is not None:
+            # 扫描时这一步每个广播包都会执行：选中状态没变的卡片不重新套样式
+            if card is not None and bool(card.property("selected")) != item.isSelected():
                 card.setProperty("selected", item.isSelected())
                 card.style().unpolish(card)
                 card.style().polish(card)

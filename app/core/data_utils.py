@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import re
 
+# 中文输入法下打出来的是全角逗号、冒号、分号，按半角的分隔符对待
+_FULLWIDTH_SEPARATORS = str.maketrans("，：；", ",:;")
+
 
 def parse_payload(text: str, data_format: str) -> bytes:
     if data_format == "UTF-8 文本":
         return text.encode("utf-8")
     if data_format != "十六进制":
         raise ValueError("不支持的数据格式")
-    compact = text.strip()
+    compact = text.strip().translate(_FULLWIDTH_SEPARATORS)
     if not compact:
         return b""
     if re.search(r"[,;:\-\s]", compact):
@@ -42,9 +45,22 @@ DISPLAY_BOTH = "十六进制 + 文本"
 DISPLAY_FORMATS = (DISPLAY_HEX, DISPLAY_TEXT, DISPLAY_BOTH)
 
 
+def _visible_text(data: bytes) -> str:
+    """解出来的文字里，看不见的控制字符写成转义形式。
+
+    监视器按 HTML 渲染，原始的换行、制表符会丢失或被折叠；写成 \\r \\n \\t 之后，收到的是回车换行还是空格一眼能看出来。
+    """
+    decoded = data.decode("utf-8", errors="backslashreplace")
+    if decoded.isprintable():
+        return decoded
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii") for char in decoded
+    )
+
+
 def format_payload(data: bytes, display_format: str) -> str:
     if display_format == DISPLAY_TEXT:
-        return data.decode("utf-8", errors="backslashreplace") or "(空)"
+        return _visible_text(data) or "(空)"
     text = f"{bytes_to_hex(data) or '(空)'}  ({len(data)} 字节)"
     if display_format == DISPLAY_BOTH:
         decoded = data.decode("utf-8", errors="backslashreplace")

@@ -175,6 +175,39 @@ class TcpServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events["connected"][-1], (False, "", ""))
         writer_b.close()
 
+    async def test_broadcast_reaches_other_clients_when_one_is_stuck(self) -> None:
+        worker, events = new_worker()
+        await worker._connect({"protocol": "tcp_server", "host": "127.0.0.1", "port": 0})
+        port = session_port(worker)
+        loop = asyncio.get_running_loop()
+        _reader_stuck, writer_stuck = await asyncio.open_connection("127.0.0.1", port)
+        reader_ok, writer_ok = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            self.assertTrue(await wait_until(lambda: events["peers"] and len(events["peers"][-1]) == 2))
+            stuck = events["peers"][-1][0]
+            # 先接入的那台之后不再读取数据：drain() 永远不返回
+            worker._session._clients[stuck] = (None, StalledWriter())
+            arrived = loop.create_future()
+
+            async def record_arrival() -> None:
+                arrived.set_result((await reader_ok.read(3), loop.time()))
+
+            asyncio.create_task(record_arrival())
+            with patch("app.transport.network_worker.WRITE_TIMEOUT", 0.3):
+                start = loop.time()
+                await worker._write("", b"all")
+            data, at = await asyncio.wait_for(arrived, 1)
+            # 正常的客户端立刻就收到，不用等卡住的那台超时
+            self.assertEqual(data, b"all")
+            self.assertLess(at - start, 0.3)
+            self.assertEqual(events["writes"], [("全部客户端", True, "已发送 3 字节", b"all")])
+            self.assertIn("已发给 1 台客户端，1 台未送达", events["errors"][-1])
+            self.assertIn(f"{stuck}（没有读取数据）", events["errors"][-1])
+        finally:
+            writer_stuck.close()
+            writer_ok.close()
+            await worker._disconnect()
+
     async def test_send_without_clients_reports_error(self) -> None:
         worker, events = new_worker()
         await worker._connect({"protocol": "tcp_server", "host": "127.0.0.1", "port": 0})

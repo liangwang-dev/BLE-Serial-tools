@@ -8,16 +8,37 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from PySide6.QtCore import QEventLoop, QPoint, QTimer, Qt, QUrl
+from PySide6.QtCore import QEvent, QEventLoop, QPoint, QTimer, Qt, QUrl
+from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from app.ble.models import CharacteristicInfo, DeviceInfo, ServiceInfo
 from app.ble.radio import RADIO_HINTS, RADIO_MISSING, RADIO_OFF, RADIO_ON, RadioWatcher
 from app.config import resource_dir
 from app.core.settings_store import SettingsStore
-from app.ui.main_window import BLUETOOTH_SETTINGS_URL, MainWindow
-from app.ui.widgets import FittingScrollArea, ToggleSwitch
+from app.core.traffic_logger import TrafficLogger
+from app.ui.main_window import BLUETOOTH_SETTINGS_URL, MainWindow, ROLE_ADDRESS
+from app.ui.widgets import DeviceCard, FittingScrollArea, ToggleSwitch
+
+
+def knob_on_the_right(switch: ToggleSwitch) -> bool:
+    """按像素判断滑块画在右侧（开）还是左侧（关）。"""
+    image = switch.grab().toImage()
+    ratio = image.devicePixelRatio()
+    row = int(switch.height() / 2 * ratio)
+    white = QColor("#ffffff")
+    return image.pixelColor(int(31 * ratio), row) == white and image.pixelColor(int(13 * ratio), row) != white
+
+
+class PaintCountingSwitch(ToggleSwitch):
+    """记下自己被重绘了几次。grab() 是当场重画，测不出“有没有主动要求重绘”，所以要数真实的绘制事件。"""
+
+    paints = 0
+
+    def paintEvent(self, event) -> None:
+        PaintCountingSwitch.paints += 1
+        super().paintEvent(event)
 
 
 class EchoServer(threading.Thread):
@@ -158,6 +179,47 @@ class MainWindowSmokeTests(unittest.TestCase):
             window._ble_worker.scanning_changed.emit(False)
             self.assertEqual(set(window._devices), {"AA:BB:CC:DD:EE:02"})
             self.assertEqual(window.device_list.count(), 1)
+        finally:
+            window.close()
+            self.app.processEvents()
+
+    @staticmethod
+    def _addresses(window: MainWindow) -> list[str]:
+        return [window.device_list.item(row).data(ROLE_ADDRESS) for row in range(window.device_list.count())]
+
+    def test_scan_updates_devices_without_rebuilding_the_list(self) -> None:
+        # 扫描时每个广播包都会刷新列表：每次都整表重建的话界面会被占满，滚动位置和选中项也保不住
+        window = MainWindow()
+        try:
+            window.show()
+            devices = [DeviceInfo(f"AA:{index:02d}", f"Sensor {index}", -50 - index) for index in range(30)]
+            window._ble_worker.scanning_changed.emit(True)
+            window._ble_worker.devices_updated.emit(devices)
+            window.device_list.setCurrentRow(3)
+            scroll = window.device_list.verticalScrollBar()
+            scroll.setValue(scroll.maximum())
+            QTest.qWait(50)
+            scrolled = scroll.value()
+            item = window.device_list.item(0)
+            card = window.device_list.itemWidget(item)
+
+            # 下一个广播包：有一台信号变了，又发现了一台新的
+            changed = list(devices)
+            changed[5] = DeviceInfo(devices[5].address, "Sensor 5", -30)
+            window._ble_worker.devices_updated.emit([*changed, DeviceInfo("BB:99", "New", -70)])
+            self.assertIs(window.device_list.item(0), item)
+            self.assertIs(window.device_list.itemWidget(item), card)
+            # 扫描期间按发现的先后排列，新发现的排在末尾，列表不会在鼠标底下跳动
+            self.assertEqual(self._addresses(window), [device.address for device in devices] + ["BB:99"])
+            updated = window.device_list.itemWidget(window.device_list.item(5))
+            self.assertEqual(updated.findChild(QLabel, "deviceSignal").text(), "-30 dBm")
+            self.assertEqual(window._selected_device.address, devices[3].address)
+            self.assertEqual(scroll.value(), scrolled)
+
+            # 扫描结束后按信号强度排一次，选中项跟着走
+            window._ble_worker.scanning_changed.emit(False)
+            self.assertEqual(self._addresses(window)[:3], [devices[5].address, devices[0].address, devices[1].address])
+            self.assertEqual(window._selected_device.address, devices[3].address)
         finally:
             window.close()
             self.app.processEvents()
@@ -525,6 +587,23 @@ class MainWindowSmokeTests(unittest.TestCase):
             window.close()
             self.app.processEvents()
 
+    def test_logging_failure_turns_the_switch_off_visually(self) -> None:
+        # 日志文件建不出来：开关改回关闭时滑块也要回去，不能留下“轨道是关的、滑块在开的位置”
+        window = MainWindow()
+        try:
+            window.show()
+            with patch.object(TrafficLogger, "set_enabled", side_effect=OSError("denied")), patch(
+                "app.ui.main_window.QMessageBox.warning"
+            ) as warning:
+                window.log_toggle.setChecked(True)
+            warning.assert_called_once()
+            self.assertFalse(window.log_toggle.isChecked())
+            QTest.qWait(250)
+            self.assertFalse(knob_on_the_right(window.log_toggle))
+        finally:
+            window.close()
+            self.app.processEvents()
+
     def test_right_column_never_overlaps(self) -> None:
         # 右侧这一列在默认窗口高度下刚好放满：给发送面板加控件时很容易又放不下，控件会叠在一起。
         # 控件的内边距和边框来自样式表，所以这里要按真实的样式来量
@@ -742,6 +821,11 @@ class MainWindowSmokeTests(unittest.TestCase):
             self.assertIn("68 69 0D 0A (4 字节) | hi..", window.console.toPlainText())
             self.assertEqual(window.rx_count.text(), "RX  2")
             self.assertEqual(window.tx_count.text(), "TX  1")
+
+            # 文本模式下，回车换行等控制字符写成转义形式，不会在渲染时丢失
+            window.display_format.setCurrentText("UTF-8 文本")
+            window._ble_worker.value_updated.emit("char", b"OK\r\n", "notify")
+            self.assertIn("OK\\r\\n", window.console.toPlainText())
         finally:
             window.close()
             self.app.processEvents()
@@ -937,6 +1021,106 @@ class MainWindowSmokeTests(unittest.TestCase):
         finally:
             window.close()
             self.app.processEvents()
+
+
+class DeviceCardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_card_text_follows_the_latest_advertisement(self) -> None:
+        card = DeviceCard("Sensor A", "AA:BB", -50)
+        self.addCleanup(card.deleteLater)
+        card.update_device("Sensor B", "AA:CC", -30)
+        self.assertEqual(card.findChild(QLabel, "deviceName").text(), "Sensor B")
+        self.assertEqual(card.findChild(QLabel, "deviceAddress").text(), "AA:CC")
+        self.assertEqual(card.findChild(QLabel, "deviceSignal").text(), "-30 dBm")
+
+    def test_card_without_signal_shows_status_text(self) -> None:
+        # 串口、网络模式的卡片右下角固定显示类型，不随信号变
+        card = DeviceCard("COM3", "COM3", None, status_text="串口")
+        self.addCleanup(card.deleteLater)
+        card.update_device("COM3", "COM3", -10)
+        self.assertEqual(card.findChild(QLabel, "deviceSignal").text(), "串口")
+        self.assertFalse(card.property("selected"))
+
+
+class ToggleSwitchTests(unittest.TestCase):
+    """开关画出来的样子要跟上实际状态：焦点圈只在键盘焦点下出现，滑块位置和悬停颜色不依赖信号或别处的重绘。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self) -> None:
+        # 前面放一个按钮接住窗口的初始焦点，这样点开关、按 Tab 时才真的发生焦点转移
+        self.window = QWidget()
+        layout = QVBoxLayout(self.window)
+        self.first = QPushButton("扫描")
+        self.switch = PaintCountingSwitch("记录收发日志")
+        layout.addWidget(self.first)
+        layout.addWidget(self.switch)
+        self.window.show()
+        if not QTest.qWaitForWindowActive(self.window.windowHandle(), 2000):
+            self.skipTest("窗口拿不到焦点，无法验证焦点圈")
+        self.addCleanup(self.window.close)
+
+    def _has_focus_ring(self) -> bool:
+        """轨道正上方那一横有没有被画上东西；没有焦点圈时这一横是纯背景。"""
+        image = self.switch.grab().toImage()
+        ratio = image.devicePixelRatio()
+        row = int(((self.switch.height() - 22) // 2 - 2) * ratio)
+        background = image.pixelColor(int(48 * ratio), row)
+        return any(image.pixelColor(int(x * ratio), row) != background for x in range(13, 32))
+
+    def test_mouse_click_leaves_no_focus_ring(self) -> None:
+        QTest.mouseClick(self.switch, Qt.LeftButton, pos=QPoint(20, self.switch.height() // 2))
+        self.app.processEvents()
+        self.assertTrue(self.switch.isChecked())
+        self.assertTrue(self.switch.hasFocus())
+        self.assertFalse(self._has_focus_ring())
+
+    def test_tab_focus_shows_focus_ring_until_focus_leaves(self) -> None:
+        self.first.setFocus()
+        QTest.keyClick(self.first, Qt.Key_Tab)
+        self.app.processEvents()
+        self.assertTrue(self.switch.hasFocus())
+        self.assertTrue(self._has_focus_ring())
+
+        QTest.keyClick(self.switch, Qt.Key_Tab)
+        self.app.processEvents()
+        self.assertFalse(self.switch.hasFocus())
+        self.assertFalse(self._has_focus_ring())
+
+    def _track_color(self) -> QColor:
+        """轨道右侧中点的颜色：滑块在左边时这里只有轨道，能看出悬停变亮没有。"""
+        image = self.switch.grab().toImage()
+        ratio = image.devicePixelRatio()
+        return image.pixelColor(int(36 * ratio), int(self.switch.height() / 2 * ratio))
+
+    def test_knob_follows_the_state_even_when_signals_are_blocked(self) -> None:
+        # 日志启动失败或写入失败时，主窗口会屏蔽着信号把开关改回关闭，滑块不能停在“开”的位置
+        self.switch.setChecked(True)
+        QTest.qWait(250)  # 等滑块动画走完
+        self.assertTrue(knob_on_the_right(self.switch))
+        self.switch.blockSignals(True)
+        self.switch.setChecked(False)
+        self.switch.blockSignals(False)
+        QTest.qWait(250)
+        self.assertFalse(knob_on_the_right(self.switch))
+
+    def test_hover_highlight_is_repainted_on_enter_and_leave(self) -> None:
+        # 鼠标进出时 Qt 不会自己重绘：控件要主动要求，否则悬停颜色要等别处触发重绘才出现，移开之后也退不掉
+        idle = QColor("#2b3950")
+        for hovered in (True, False):
+            with self.subTest(hovered=hovered):
+                PaintCountingSwitch.paints = 0
+                # 和 Qt 交付鼠标进出时的做法一致：先改属性，再发 Enter / Leave 事件
+                self.switch.setAttribute(Qt.WA_UnderMouse, hovered)
+                QApplication.sendEvent(self.switch, QEvent(QEvent.Enter if hovered else QEvent.Leave))
+                self.app.processEvents()
+                self.assertGreater(PaintCountingSwitch.paints, 0)
+                self.assertEqual(self._track_color().name(), idle.lighter(115).name() if hovered else idle.name())
 
 
 if __name__ == "__main__":

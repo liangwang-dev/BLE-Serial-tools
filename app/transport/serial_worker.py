@@ -31,7 +31,8 @@ class SerialWorker(TransportWorker):
             while not self._stop_event.is_set():
                 self._read_available()
                 try:
-                    command = self._commands.get(timeout=0.02)
+                    # 打开了串口才需要定时回来收数据；没打开就一直等到有指令，不用空转
+                    command = self._commands.get(timeout=0.02 if self._serial is not None else None)
                 except queue.Empty:
                     continue
                 self._handle_command(command)

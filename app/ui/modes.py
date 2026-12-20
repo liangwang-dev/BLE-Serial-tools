@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+STREAM_SEND_LIMIT = 65536      # 串口和 TCP 的单次发送上限（字节）；BLE 受单个属性长度限制，UDP 受单个数据报限制
+
 
 @dataclass(frozen=True)
 class ModeSpec:
@@ -53,7 +55,7 @@ _NETWORK_COMMON = {
     "splitter_sizes": (560, 430),
     "ready_message": _NETWORK_READY_MESSAGE,
     "status_title": "网络状态",
-    "send_limit": 65536,
+    "send_limit": STREAM_SEND_LIMIT,
     "tx_operation": "TCP",
 }
 
@@ -109,6 +111,7 @@ MODE_SPECS: dict[str, ModeSpec] = {
         mode_message="串口模式 · 点击“刷新串口”查找可用端口",
         card_status="串口",
         status_title="串口状态",
+        send_limit=STREAM_SEND_LIMIT,
     ),
     "tcp_client": ModeSpec(
         key="tcp_client",

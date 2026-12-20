@@ -4,4 +4,5 @@ dist/
 __pycache__/
 *.py[cod]
 logs/
+settings.json
 *.spec

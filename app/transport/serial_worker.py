@@ -11,12 +11,17 @@ from app.core.traffic_logger import LOG_ERROR_PREFIX, TrafficLogger
 from app.transport.base import TransportWorker
 
 
+WRITE_CHUNK_SECONDS = 0.2   # 每块数据大约占用这么长的线路时间
+MAX_WRITE_CHUNK = 4096
+
+
 class SerialWorker(TransportWorker):
     def __init__(self, traffic_logger: TrafficLogger) -> None:
         super().__init__()
         self._logger = traffic_logger
         self._commands: queue.Queue[tuple] = queue.Queue()
         self._stop_event = threading.Event()
+        self._abort_write = threading.Event()
         self._serial: serial.Serial | None = None
         self._port_descriptions: dict[str, str] = {}
 
@@ -35,6 +40,7 @@ class SerialWorker(TransportWorker):
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._abort_write.set()
         self._commands.put(("stop",))
 
     def refresh_ports(self) -> None:
@@ -47,6 +53,8 @@ class SerialWorker(TransportWorker):
         self._commands.put(("connect", address, options or {}))
 
     def disconnect_device(self) -> None:
+        # 串口线程可能正在分块发送一大段数据：让它发完当前这一块就停下，再来处理断开
+        self._abort_write.set()
         self._commands.put(("disconnect",))
 
     def write(self, characteristic: str, data: bytes, response: bool) -> None:
@@ -118,21 +126,45 @@ class SerialWorker(TransportWorker):
             self.connected.emit(False, "", "")
 
     def _write(self, data: bytes) -> None:
-        if self._serial is None or not self._serial.is_open:
+        port = self._serial
+        if port is None or not port.is_open:
             self.error.emit("串口尚未打开")
             return
+        self._abort_write.clear()
+        sent = 0
+        failure = None
         try:
-            remaining = memoryview(data)
-            while remaining:
-                written = self._serial.write(remaining)
-                if written <= 0:
-                    raise OSError("串口未写入数据")
-                remaining = remaining[written:]
-            self._serial.flush()
-            self._log_traffic("TX", "SERIAL", data, "write")
-            self.write_result.emit("SERIAL", True, f"已发送 {len(data)} 字节", data)
+            chunk_size = self._write_chunk_size(port)
+            # 分块发送：几十 KB 在低波特率下要占用线路几十秒，期间照常接收，并且能被断开或退出打断
+            while sent < len(data) and self._serial is port and not self._abort_write.is_set():
+                remaining = memoryview(data[sent:sent + chunk_size])
+                while remaining:
+                    written = port.write(remaining)
+                    if written <= 0:
+                        raise OSError("串口未写入数据")
+                    remaining = remaining[written:]
+                    sent += written
+                port.flush()  # 等这一块发完再发下一块
+                self._read_available()
         except Exception as exc:
-            self.error.emit(f"串口发送失败：{exc}")
+            failure = f"串口发送失败：{exc}"
+        if sent:
+            self._log_traffic("TX", "SERIAL", data[:sent], "write")
+        if failure:
+            self.error.emit(failure)
+        elif sent < len(data):
+            self.error.emit(f"串口发送被中断：已发送 {sent}/{len(data)} 字节")
+        else:
+            self.write_result.emit("SERIAL", True, f"已发送 {len(data)} 字节", data)
+
+    @staticmethod
+    def _write_chunk_size(port) -> int:
+        # 每字节按 10 位算（起始位、8 个数据位、停止位），波特率 // 50 约等于 WRITE_CHUNK_SECONDS 内能发完的字节数
+        try:
+            baudrate = int(port.baudrate)
+        except (AttributeError, TypeError, ValueError):
+            return MAX_WRITE_CHUNK
+        return min(MAX_WRITE_CHUNK, max(1, baudrate // 50))
 
     def _read_available(self) -> None:
         if self._serial is None or not self._serial.is_open:

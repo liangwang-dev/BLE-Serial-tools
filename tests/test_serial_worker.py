@@ -1,37 +1,64 @@
 from __future__ import annotations
 
+import contextlib
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from app.core.traffic_logger import TrafficLogger
 from app.transport.serial_worker import SerialWorker
 
 
 class FakeSerial:
-    def __init__(self, max_write: int | None = None) -> None:
+    def __init__(self, max_write: int | None = None, baudrate: int = 115200) -> None:
         self.is_open = True
+        self.baudrate = baudrate
         self.in_waiting = 0
         self.written = b""
         self.read_data = b""
         self.max_write = max_write
+        self.write_sizes: list[int] = []
+        self.flushes = 0
+        self.on_write = None      # 每次写入后调用，用来模拟“发送途中”发生的事
 
     def write(self, data: bytes) -> int:
         chunk = bytes(data if self.max_write is None else data[:self.max_write])
+        self.write_sizes.append(len(data))
         self.written += chunk
+        if self.on_write:
+            self.on_write()
         return len(chunk)
 
     def flush(self) -> None:
-        pass
+        self.flushes += 1
 
     def reset_input_buffer(self) -> None:
         self.read_data = b""
 
     def read(self, size: int) -> bytes:
-        return self.read_data[:size]
+        data = self.read_data[:size]
+        self.read_data = self.read_data[len(data):]
+        self.in_waiting = max(0, self.in_waiting - len(data))
+        return data
 
     def close(self) -> None:
         self.is_open = False
+
+
+@contextlib.contextmanager
+def opened(max_write: int | None = None, baudrate: int = 115200):
+    """串口已经打开的 worker，以及假串口、收录信号参数的字典和记录收发日志的替身。"""
+    logger = Mock()
+    logger.log.return_value = None
+    worker = SerialWorker(logger)
+    fake = FakeSerial(max_write, baudrate)
+    events = {"results": [], "values": [], "errors": []}
+    worker.write_result.connect(lambda *args: events["results"].append(args))
+    worker.value_updated.connect(lambda *args: events["values"].append(args))
+    worker.error.connect(events["errors"].append)
+    with patch("app.transport.serial_worker.serial.Serial", return_value=fake):
+        worker._connect("COM3", {"baudrate": baudrate, "bytesize": 8, "parity": "N", "stopbits": 1})
+        yield worker, fake, events, logger
 
 
 class SerialWorkerTests(unittest.TestCase):
@@ -67,15 +94,11 @@ class SerialWorkerTests(unittest.TestCase):
         self.assertEqual(reads[0], ("SERIAL", b"OK", "read"))
 
     def test_partial_write_retries_until_all_bytes_are_sent(self) -> None:
-        worker = SerialWorker(TrafficLogger())
-        fake = FakeSerial(max_write=1)
-        writes = []
-        worker.write_result.connect(lambda *args: writes.append(args))
-        with patch("app.transport.serial_worker.serial.Serial", return_value=fake):
-            worker._connect("COM3", {"baudrate": 9600, "bytesize": 8, "parity": "N", "stopbits": 1})
+        with opened(max_write=1) as (worker, fake, events, _logger):
             worker._write(b"ABC")
         self.assertEqual(fake.written, b"ABC")
-        self.assertEqual(writes[0][3], b"ABC")
+        self.assertEqual(events["results"][0][3], b"ABC")
+        self.assertEqual(events["errors"], [])
 
     def test_duplicate_connect_does_not_reopen_open_port(self) -> None:
         worker = SerialWorker(TrafficLogger())
@@ -87,6 +110,82 @@ class SerialWorkerTests(unittest.TestCase):
             worker._connect("COM3", {"baudrate": 9600, "bytesize": 8, "parity": "N", "stopbits": 1})
         self.assertEqual(serial_class.call_count, 1)
         self.assertEqual(len(connected), 1)
+
+
+class SerialChunkedWriteTests(unittest.TestCase):
+    def test_chunk_size_follows_baud_rate(self) -> None:
+        for baudrate, expected in ((115200, 2304), (9600, 192), (921600, 4096), (50, 1), (0, 1)):
+            with self.subTest(baudrate=baudrate):
+                self.assertEqual(SerialWorker._write_chunk_size(SimpleNamespace(baudrate=baudrate)), expected)
+        # 读不到波特率时按最大的块发
+        self.assertEqual(SerialWorker._write_chunk_size(SimpleNamespace()), 4096)
+        self.assertEqual(SerialWorker._write_chunk_size(SimpleNamespace(baudrate=None)), 4096)
+
+    def test_large_send_is_split_into_chunks_and_keeps_receiving(self) -> None:
+        with opened(baudrate=9600) as (worker, fake, events, logger):  # 每块约 192 字节
+            order = []
+            worker.write_result.connect(lambda *_args: order.append("result"))
+            worker.value_updated.connect(lambda *_args: order.append("rx"))
+
+            def receive_while_sending() -> None:
+                if len(fake.write_sizes) == 2:  # 第二块写出时，对端发来了一小段数据
+                    fake.read_data = b"OK"
+                    fake.in_waiting = 2
+
+            fake.on_write = receive_while_sending
+            payload = bytes(range(256)) * 4
+            worker._write(payload)
+        # 发送结束之前，对端在这期间发来的数据已经读到了
+        self.assertEqual(order, ["rx", "result"])
+        self.assertEqual(fake.written, payload)
+        self.assertEqual(fake.write_sizes, [192] * 5 + [64])
+        self.assertEqual(fake.flushes, 6)
+        self.assertEqual(events["errors"], [])
+        self.assertEqual(
+            logger.log.call_args_list,
+            [call("RX", "SERIAL", b"OK", "read"), call("TX", "SERIAL", payload, "write")],
+        )
+
+    def test_disconnect_interrupts_a_long_send(self) -> None:
+        with opened(baudrate=9600) as (worker, fake, events, logger):
+            fake.on_write = worker.disconnect_device  # 发送途中用户点了“断开串口”
+            worker._write(b"x" * 1000)
+        # 当前这一块发完就停下，并且如实报告发了多少
+        self.assertEqual(fake.written, b"x" * 192)
+        self.assertEqual(events["errors"], ["串口发送被中断：已发送 192/1000 字节"])
+        self.assertEqual(events["results"], [])
+        logger.log.assert_called_once_with("TX", "SERIAL", b"x" * 192, "write")
+
+    def test_stop_interrupts_a_long_send(self) -> None:
+        with opened(baudrate=9600) as (worker, fake, events, _logger):
+            fake.on_write = worker.stop  # 发送途中用户关掉了窗口
+            worker._write(b"x" * 1000)
+        self.assertEqual(events["errors"], ["串口发送被中断：已发送 192/1000 字节"])
+        self.assertEqual(events["results"], [])
+
+    def test_write_failure_reports_bytes_already_sent(self) -> None:
+        with opened(baudrate=9600) as (worker, fake, events, logger):
+            calls = []
+
+            def port_disappears() -> None:
+                calls.append(1)
+                if len(calls) == 3:
+                    raise OSError("port gone")
+
+            fake.on_write = port_disappears
+            worker._write(b"x" * 1000)
+        self.assertEqual(events["errors"], ["串口发送失败：port gone"])
+        self.assertEqual(events["results"], [])
+        logger.log.assert_called_once_with("TX", "SERIAL", b"x" * 384, "write")
+
+    def test_next_send_starts_from_scratch_after_an_interrupted_one(self) -> None:
+        with opened(baudrate=9600) as (worker, fake, events, _logger):
+            fake.on_write = worker.disconnect_device
+            worker._write(b"x" * 1000)
+            fake.on_write = None
+            worker._write(b"ok")
+        self.assertEqual(events["errors"], ["串口发送被中断：已发送 192/1000 字节"])
+        self.assertEqual(events["results"][0][1:], (True, "已发送 2 字节", b"ok"))
 
 
 if __name__ == "__main__":

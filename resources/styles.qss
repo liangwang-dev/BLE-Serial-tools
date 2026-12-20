@@ -15,6 +15,14 @@ QLabel#deviceTitle { color: #ffffff; font-size: 16px; font-weight: 600; }
 QLabel#counter { color: #71839f; font-size: 12px; }
 QLabel#statusConnected { color: #34d399; font-weight: 600; }
 QLabel#statusDisconnected { color: #8292ab; font-weight: 600; }
+/* 电脑蓝牙不可用时的提示条，只在 BLE 模式下出现 */
+QLabel#radioWarning {
+    color: #fcd34d;
+    background: #2a2312;
+    border: 1px solid #6b5a1e;
+    border-radius: 8px;
+    padding: 8px 10px;
+}
 QFrame#brandBadge { border-radius: 12px; }
 QLineEdit, QComboBox, QTextEdit, QPlainTextEdit, QSpinBox {
     background: #131e31;
@@ -27,6 +35,16 @@ QLineEdit:focus, QComboBox:focus, QTextEdit:focus { border: 1px solid #3b82f6; }
 QComboBox::drop-down { border: none; width: 24px; }
 QComboBox QLineEdit { background: transparent; border: none; padding: 0; }
 QSpinBox#consoleFontSize { padding: 4px 6px; }
+QSpinBox#autoSendInterval { padding: 0px 2px; }
+/* 右侧面板列外层的滚动区域只在窗口较矮时出现，平时不能带出底色和边框 */
+QScrollArea { background: transparent; border: none; }
+QScrollArea > QWidget > QWidget { background: transparent; }
+QCheckBox { color: #a8b8cf; spacing: 6px; }
+QCheckBox:disabled { color: #53637b; }
+QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid #3b4f6e; border-radius: 4px; background: #131e31; }
+QCheckBox::indicator:hover { border-color: #3b82f6; }
+QCheckBox::indicator:checked { background: #2563eb; border-color: #3b82f6; }
+QCheckBox::indicator:disabled { background: #141d2d; border-color: #202b40; }
 QComboBox QAbstractItemView {
     background: #172238;
     border: 1px solid #33425d;

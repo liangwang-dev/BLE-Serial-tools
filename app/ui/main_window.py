@@ -7,6 +7,7 @@ from PySide6.QtCore import QSize, QTimer, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QFrame,
     QGridLayout,
@@ -30,17 +31,19 @@ from PySide6.QtWidgets import (
 )
 
 from app.ble.models import DeviceInfo
+from app.ble.radio import RADIO_DISABLED, RADIO_HINTS, RADIO_MISSING, RADIO_OFF, is_bluetooth_unavailable
 from app.ble.worker import BleWorker
 from app.config import APP_NAME, APP_VERSION, application_dir, resource_dir
 from app.core.data_utils import DISPLAY_FORMATS, bytes_to_hex, bytes_to_preview, format_payload, parse_payload
 from app.core.device_filter import matches_name_filter
-from app.core.network_utils import is_ip_address
+from app.core.network_utils import is_ip_address, is_local_address
+from app.core.settings_store import SettingsStore
 from app.core.traffic_logger import LOG_ERROR_PREFIX, TrafficLogger
 from app.transport.base import WorkerThread
 from app.transport.network_worker import NETWORK_PROTOCOLS, NetworkWorker
 from app.transport.serial_worker import SerialWorker
 from app.ui.modes import MODE_SPECS, ModeSpec
-from app.ui.widgets import DeviceCard, LogoBadge, ToggleSwitch
+from app.ui.widgets import DeviceCard, FittingScrollArea, LogoBadge, ToggleSwitch
 
 
 ROLE_ADDRESS = Qt.UserRole + 1
@@ -50,6 +53,18 @@ ROLE_PROPERTIES = Qt.UserRole + 4
 
 CONSOLE_SOFT_LIMIT = 4000     # 监视器行数超过后，一次性裁掉最旧的一半
 CONSOLE_KEEP_LINES = 2000
+
+SETTINGS_FILENAME = "settings.json"
+ADDRESS_HISTORY_LIMIT = 10    # 每个地址下拉框最多记住的条目数
+
+BLUETOOTH_SETTINGS_URL = "ms-settings:bluetooth"
+
+# BLE 模式下电脑蓝牙不可用时，提示条的标题、正文和是否附带“打开蓝牙设置”的链接
+_RADIO_WARNINGS = {
+    RADIO_OFF: ("电脑蓝牙未开启", "请在系统设置中打开蓝牙", True),
+    RADIO_DISABLED: ("电脑蓝牙已被禁用", "请关闭飞行模式或打开无线开关", True),
+    RADIO_MISSING: ("未检测到蓝牙适配器", "请确认电脑带有蓝牙功能，或已插入蓝牙适配器", False),
+}
 
 
 class MainWindow(QMainWindow):
@@ -69,6 +84,7 @@ class MainWindow(QMainWindow):
         self._subscribed: set[str] = set()
         self._mode = "ble"
         self._spec: ModeSpec = MODE_SPECS[self._mode]
+        self._radio_state: str | None = None     # 电脑蓝牙射频的状态，由 BLE 后台线程报告
         self._local_addresses: list[str] = []
         self._ble_ready = False
         self._serial_ready = False
@@ -78,6 +94,10 @@ class MainWindow(QMainWindow):
         self._rx_bytes = 0
         self._tx_bytes = 0
         self._traffic_logger = TrafficLogger()
+        self._settings = SettingsStore(application_dir() / SETTINGS_FILENAME)
+        self._settings_warning_shown = False
+        self._restored_bind_addresses: dict[QComboBox, str] = {}
+        self._send_pending = False      # 已交给后台、还没拿到结果的一次发送
         self._ble_worker = BleWorker(self._traffic_logger)
         self._serial_worker = SerialWorker(self._traffic_logger)
         self._network_worker = NetworkWorker(self._traffic_logger)
@@ -206,6 +226,7 @@ class MainWindow(QMainWindow):
         for combo in (self.listen_address_input, self.udp_bind_address_input):
             combo.addItem("0.0.0.0")
             combo.setCurrentText("0.0.0.0")
+        self._restore_network_settings()
 
         self.network_pages = QStackedWidget()
         self.network_pages.addWidget(self._build_form_page(
@@ -313,6 +334,14 @@ class MainWindow(QMainWindow):
         scan_row.addWidget(self.scan_button, 1)
         scan_row.addWidget(self.clear_button)
         layout.addLayout(scan_row)
+
+        # 电脑蓝牙没开、被禁用或没有适配器时才显示，平时不占位置
+        self.radio_warning = QLabel()
+        self.radio_warning.setObjectName("radioWarning")
+        self.radio_warning.setWordWrap(True)
+        self.radio_warning.linkActivated.connect(self._open_bluetooth_settings)
+        self.radio_warning.hide()
+        layout.addWidget(self.radio_warning)
 
         list_header = QHBoxLayout()
         self.list_title = QLabel("附近设备")
@@ -439,7 +468,8 @@ class MainWindow(QMainWindow):
         data_panel.setMinimumWidth(370)
         self.data_panel = data_panel
         data_panel.setLayout(self._build_data_panel())
-        self.workspace_splitter.addWidget(data_panel)
+        # BLE 模式下这一列是上下两块面板，窗口较矮时放不下：让它可以滚动，而不是把控件叠在一起
+        self.workspace_splitter.addWidget(FittingScrollArea(data_panel))
         self.workspace_splitter.setStretchFactor(0, 1)
         self.workspace_splitter.setStretchFactor(1, 0)
         self.workspace_splitter.setSizes([700, 370])
@@ -512,6 +542,8 @@ class MainWindow(QMainWindow):
 
     def _build_data_panel(self) -> QVBoxLayout:
         panel_layout = QVBoxLayout()
+        # 和左列一样直接贴着分隔条排。默认窗口高度下这一列本来就刚好放满，多一层边距会放不下
+        panel_layout.setContentsMargins(0, 0, 0, 0)
         panel_layout.setSpacing(16)
 
         send_panel = QFrame()
@@ -520,7 +552,8 @@ class MainWindow(QMainWindow):
         send_panel.setMinimumWidth(300)
         send_layout = QVBoxLayout(send_panel)
         send_layout.setContentsMargins(16, 16, 16, 16)
-        send_layout.setSpacing(10)
+        # 8 而不是 10：默认窗口高度下这一列刚好放满，再松一点右下角就会挤出滚动条
+        send_layout.setSpacing(8)
 
         title_row = QHBoxLayout()
         title = QLabel("数据交互")
@@ -541,8 +574,12 @@ class MainWindow(QMainWindow):
         format_label.setObjectName("sectionTitle")
         self.data_format = QComboBox()
         self.data_format.addItems(["十六进制", "UTF-8 文本"])
+        # 发送选项都并进原有的两行里，不额外占高度：窗口较矮时这一列本来就放不下
+        self.append_newline = QCheckBox("追加 \\r\\n")
+        self.append_newline.setToolTip("发送时在数据末尾自动加上回车换行（0D 0A），十六进制和文本模式都适用")
         format_row.addWidget(format_label)
         format_row.addWidget(self.data_format, 1)
+        format_row.addWidget(self.append_newline)
         send_layout.addLayout(format_row)
 
         self.send_input = QTextEdit()
@@ -551,21 +588,38 @@ class MainWindow(QMainWindow):
         send_layout.addWidget(self.send_input)
 
         options = QHBoxLayout()
+        options.setSpacing(12)
         self.response_checkbox = ToggleSwitch("等待写入响应")
         self.response_checkbox.setChecked(True)
         options.addWidget(self.response_checkbox)
+        self.auto_send = QCheckBox("定时发送")
+        self.auto_send.setToolTip("按设定间隔重复发送。只在连接期间有效，断开后自动停止")
+        self.auto_send_interval = QSpinBox()
+        self.auto_send_interval.setObjectName("autoSendInterval")
+        self.auto_send_interval.setRange(50, 3600000)
+        self.auto_send_interval.setValue(1000)
+        self.auto_send_interval.setSingleStep(100)
+        self.auto_send_interval.setSuffix(" ms")
+        self.auto_send_interval.setFixedWidth(92)
+        self.auto_send_interval.valueChanged.connect(self._on_auto_send_interval_changed)
+        self.auto_send.toggled.connect(self._on_auto_send_toggled)
+        self._auto_send_timer = QTimer(self)
+        self._auto_send_timer.timeout.connect(self._auto_send_tick)
+        options.addWidget(self.auto_send)
+        options.addWidget(self.auto_send_interval)
         options.addStretch(1)
         send_layout.addLayout(options)
 
         self.send_button = QPushButton("发送数据")
         self.send_button.setObjectName("primaryButton")
         self.send_button.setEnabled(False)
-        self.send_button.clicked.connect(self._send_data)
+        self.send_button.clicked.connect(self._on_send_button_clicked)
         send_layout.addWidget(self.send_button)
         shortcut = QShortcut(QKeySequence("Ctrl+Return"), self.send_input)
         shortcut.activated.connect(self._send_data)
 
-        send_tip = QLabel("支持 HEX 与 UTF-8；十六进制可使用空格、逗号或连字符分隔。")
+        # 一句话要能在一行里放下：窗口不高时这块只能分到一行的高度
+        send_tip = QLabel("支持 HEX 与 UTF-8；十六进制可用空格、逗号或连字符分隔")
         send_tip.setObjectName("muted")
         send_tip.setWordWrap(True)
         send_layout.addWidget(send_tip)
@@ -641,6 +695,7 @@ class MainWindow(QMainWindow):
             worker.error.connect(self._on_error)
         self._ble_worker.services_ready.connect(self._on_services_ready)
         self._ble_worker.subscription_changed.connect(self._on_subscription_changed)
+        self._ble_worker.radio_state.connect(self._on_radio_state)
         self._network_worker.local_addresses.connect(self._on_local_addresses)
 
     def _on_worker_ready(self) -> None:
@@ -654,7 +709,7 @@ class MainWindow(QMainWindow):
             return
         self._update_controls()
         if self.sender() is self._worker:
-            self.statusBar().showMessage(self._spec.ready_message, 5000)
+            self._show_mode_status(self._spec.ready_message)
             if self.sender() is self._serial_worker:
                 self._serial_worker.refresh_ports()
             elif self.sender() is self._network_worker:
@@ -686,6 +741,47 @@ class MainWindow(QMainWindow):
         if not self._devices:
             self._append_console(self._spec.scan_empty, "#8292ab")
         self.statusBar().showMessage(self._spec.scan_done.format(count=len(self._devices)), 6000)
+
+    def _on_radio_state(self, state: str) -> None:
+        previous, self._radio_state = self._radio_state, state
+        self._update_radio_warning()
+        if self._mode != "ble":
+            return
+        if is_bluetooth_unavailable(state):
+            # 启动时就是这样的话有提示条就够了；使用过程中才关掉蓝牙时再留一条记录
+            if previous is not None and previous != state:
+                self._append_console(RADIO_HINTS[state], "#fbbf24")
+            self.statusBar().showMessage(RADIO_HINTS[state], 0)
+        elif previous is not None and is_bluetooth_unavailable(previous):
+            self._append_console("电脑蓝牙已开启", "#34d399")
+            self.statusBar().showMessage("电脑蓝牙已开启 · 可以开始扫描", 5000)
+
+    def _radio_hint(self) -> str | None:
+        """BLE 模式下电脑蓝牙不可用时返回提示文案，其余情况返回 None。"""
+        state = self._radio_state
+        if self._mode == "ble" and is_bluetooth_unavailable(state):
+            return RADIO_HINTS[state]
+        return None
+
+    def _show_mode_status(self, fallback: str) -> None:
+        """电脑蓝牙不可用时在状态栏常驻提示，否则显示各模式自己的就绪文案。"""
+        hint = self._radio_hint()
+        self.statusBar().showMessage(hint or fallback, 0 if hint else 5000)
+
+    def _open_bluetooth_settings(self, url: str) -> None:
+        QDesktopServices.openUrl(QUrl(url))
+
+    def _update_radio_warning(self) -> None:
+        """只在 BLE 模式下、且已知电脑蓝牙不可用时显示提示条。"""
+        warning = _RADIO_WARNINGS.get(self._radio_state) if self._mode == "ble" else None
+        if warning is None:
+            self.radio_warning.hide()
+            return
+        title, body, has_link = warning
+        # 链接单独占一行：跟在正文后面会被挤到下一行，只剩一两个字
+        link = f'<br><a style="color:#93c5fd" href="{BLUETOOTH_SETTINGS_URL}">打开蓝牙设置</a>' if has_link else ""
+        self.radio_warning.setText(f"<b>{title}</b><br>{body}{link}")
+        self.radio_warning.show()
 
     def _on_devices_updated(self, devices: list[DeviceInfo]) -> None:
         if self.sender() is not self._worker:
@@ -836,17 +932,87 @@ class MainWindow(QMainWindow):
             raise ValueError(f"{label}无效：{address}")
         return address
 
+    def _address_fields(self) -> list[tuple[QComboBox, str, bool]]:
+        """地址下拉框、它在设置文件里的名字，以及保存时是否排除自动检测到的本机地址。"""
+        return [
+            (self.remote_host_input, "remote_host", False),
+            (self.listen_address_input, "listen_address", True),
+            (self.udp_bind_address_input, "udp_bind_address", True),
+            (self.udp_target_host_input, "udp_target_host", False),
+        ]
+
     def _remember_choices(self) -> None:
-        """把本次填写的地址留在下拉框中，下次可以直接选择。"""
-        for combo in (
-            self.remote_host_input,
-            self.listen_address_input,
-            self.udp_bind_address_input,
-            self.udp_target_host_input,
-        ):
+        """把这次填写的地址留在下拉框里，下次可以直接选择；再连同历史一起写入设置文件。"""
+        for combo, _key, _skip_detected in self._address_fields():
             text = combo.currentText().strip()
-            if text and combo.findText(text) < 0:
-                combo.insertItem(0, text)
+            if not text:
+                continue
+            index = combo.findText(text)
+            if index >= 0:
+                combo.removeItem(index)
+            # 最近使用的排在最前面；监听 / 绑定地址的“0.0.0.0”固定排在第一位
+            combo.insertItem(1 if combo.itemText(0) == "0.0.0.0" else 0, text)
+            while combo.count() > ADDRESS_HISTORY_LIMIT:
+                combo.removeItem(combo.count() - 1)
+            # 删除当前所在的项会改动输入框里的文字（变成相邻的一项），这里改回去
+            combo.setCurrentText(text)
+        self._save_network_settings()
+
+    def _save_network_settings(self) -> None:
+        """保存地址历史和这次连接用的地址。自动检测到的本机地址不存，下次启动会重新检测。"""
+        detected = {"0.0.0.0", *self._local_addresses}
+        history = {
+            key: [
+                combo.itemText(index) for index in range(combo.count())
+                if not (skip_detected and combo.itemText(index) in detected)
+            ]
+            for combo, key, skip_detected in self._address_fields()
+        }
+        saved = self._settings.get("network", {})
+        last = dict(saved["last"]) if isinstance(saved, dict) and isinstance(saved.get("last"), dict) else {}
+        last[self._mode] = self._network_options()
+        saved_ok = self._settings.set("network", {"history": history, "last": last})
+        if not saved_ok and not self._settings_warning_shown:
+            # 写不进去（例如程序放在只读目录）不影响使用，只在监视器里提醒一次
+            self._settings_warning_shown = True
+            self._append_console(f"地址历史无法保存到 {self._settings.path}，目录可能不可写", "#fbbf24")
+
+    def _restore_network_settings(self) -> None:
+        """把保存下来的地址历史填进下拉框，并恢复上次用的地址。"""
+        saved = self._settings.get("network", {})
+        history = saved.get("history") if isinstance(saved, dict) else None
+        last = saved.get("last") if isinstance(saved, dict) else None
+        for combo, key, _skip_detected in self._address_fields():
+            entries = history.get(key) if isinstance(history, dict) else None
+            for text in entries if isinstance(entries, list) else []:
+                if isinstance(text, str) and text and combo.findText(text) < 0:
+                    combo.addItem(text)
+        tcp_client, tcp_server, udp = (
+            last.get(key) if isinstance(last, dict) else None for key in ("tcp_client", "tcp_server", "udp")
+        )
+        self._restore_text(self.remote_host_input, tcp_client, "host")
+        self._restore_port(self.remote_port_input, tcp_client, "port")
+        self._restore_text(self.listen_address_input, tcp_server, "host")
+        self._restore_port(self.listen_port_input, tcp_server, "port")
+        self._restore_text(self.udp_bind_address_input, udp, "host")
+        self._restore_port(self.udp_bind_port_input, udp, "port")
+        self._restore_text(self.udp_target_host_input, udp, "target_host")
+        self._restore_port(self.udp_target_port_input, udp, "target_port")
+        self._restored_bind_addresses = {
+            combo: combo.currentText() for combo in (self.listen_address_input, self.udp_bind_address_input)
+        }
+
+    @staticmethod
+    def _restore_text(combo: QComboBox, record, key: str) -> None:
+        value = record.get(key) if isinstance(record, dict) else None
+        if isinstance(value, str):
+            combo.setCurrentText(value)
+
+    @staticmethod
+    def _restore_port(spinbox: QSpinBox, record, key: str) -> None:
+        value = record.get(key) if isinstance(record, dict) else None
+        if isinstance(value, int) and not isinstance(value, bool):
+            spinbox.setValue(value)
 
     def _on_protocol_changed(self) -> None:
         protocol = self.protocol_combo.currentData()
@@ -868,6 +1034,12 @@ class MainWindow(QMainWindow):
             combo.addItem("0.0.0.0")
             combo.addItems([*self._local_addresses, *typed])
             combo.setCurrentText(current)
+            # 上次用的绑定地址可能已不是本机地址（例如换了网络）：只要用户还没改过，就退回监听全部地址。
+            # 实际绑定一下来判断，检测列表里没有的地址（回环、没检测到的网卡）不能误判成失效
+            restored = self._restored_bind_addresses.pop(combo, None)
+            if restored is not None and current == restored and not is_local_address(restored):
+                combo.setCurrentText("0.0.0.0")
+                self.statusBar().showMessage(f"上次的绑定地址 {restored} 已不是本机地址，改为 0.0.0.0", 8000)
         self.local_ip_label.setText("本机 IP：" + ("、".join(self._local_addresses) or "未检测到"))
 
     def _on_connection_busy(self, busy: bool) -> None:
@@ -895,6 +1067,8 @@ class MainWindow(QMainWindow):
         else:
             if self._connected_device:
                 self._append_console("连接已断开", "#fbbf24")
+            self._stop_auto_send()
+            self._send_pending = False
             self._connected_device = None
             self._services = []
             self._subscribed.clear()
@@ -1029,7 +1203,7 @@ class MainWindow(QMainWindow):
         self.rx_count.setText(f"RX  {self._count_value(self.rx_count.text()) + 1}")
         self._update_status_panel()
 
-    def _send_data(self) -> None:
+    def _send_data(self, from_timer: bool = False) -> None:
         if not self._connected_device:
             return
         if self._spec.show_gatt:
@@ -1044,20 +1218,61 @@ class MainWindow(QMainWindow):
         text = self.send_input.toPlainText()
         try:
             data = parse_payload(text, self.data_format.currentText())
+            if self.append_newline.isChecked():
+                data += b"\r\n"
             if not data:
                 raise ValueError("发送内容不能为空")
             if len(data) > self._spec.send_limit:
-                raise ValueError(f"单次发送不能超过 {self._spec.send_limit} 字节")
+                suffix = "（含追加的 \\r\\n）" if self.append_newline.isChecked() else ""
+                raise ValueError(f"单次发送不能超过 {self._spec.send_limit} 字节{suffix}")
         except ValueError as exc:
+            if from_timer:
+                # 定时发送时内容不合法：先停下，否则每次到点都会再弹一个提示框
+                self.auto_send.setChecked(False)
             QMessageBox.warning(self, "数据格式错误", str(exc))
             return
+        self._send_pending = True
         self.send_button.setEnabled(False)
         response = self._spec.show_gatt and self.response_checkbox.isChecked()
         self._worker.write(target, data, response)
 
+    def _on_send_button_clicked(self) -> None:
+        if self._auto_send_timer.isActive():
+            self.auto_send.setChecked(False)  # 循环发送期间，按钮用来停止循环
+            return
+        self._send_data()
+
+    def _on_auto_send_toggled(self, enabled: bool) -> None:
+        if enabled:
+            interval = self.auto_send_interval.value()
+            self._auto_send_timer.start(interval)
+            self._append_console(f"已开始定时发送：每 {interval} ms 一次", "#93c5fd")
+        else:
+            was_running = self._auto_send_timer.isActive()
+            self._auto_send_timer.stop()
+            if was_running:
+                self._append_console("已停止定时发送", "#8292ab")
+        self._update_controls()
+
+    def _on_auto_send_interval_changed(self, interval: int) -> None:
+        if self._auto_send_timer.isActive():
+            self._auto_send_timer.start(interval)
+
+    def _auto_send_tick(self) -> None:
+        # 上一条还没发完就跳过这一次，不让发送请求堆积
+        if not self._send_pending:
+            self._send_data(from_timer=True)
+
+    def _stop_auto_send(self) -> None:
+        if self.auto_send.isChecked():
+            self.auto_send.setChecked(False)  # toggled 信号会停掉定时器
+        else:
+            self._auto_send_timer.stop()
+
     def _on_write_result(self, characteristic: str, success: bool, message: str, data: bytes) -> None:
         if self.sender() is not self._worker:
             return
+        self._send_pending = False
         if success:
             self._tx_bytes += len(data)
             self._append_console(
@@ -1118,6 +1333,7 @@ class MainWindow(QMainWindow):
     def _on_error(self, message: str) -> None:
         if self.sender() is not self._worker:
             return
+        self._send_pending = False
         self._append_console(message, "#fb7185")
         self.statusBar().showMessage(message, 8000)
         if message.startswith(LOG_ERROR_PREFIX):
@@ -1141,6 +1357,8 @@ class MainWindow(QMainWindow):
         self._mode = mode
         self._spec = MODE_SPECS[mode]
         self._worker = self._worker_for(mode)
+        self._stop_auto_send()
+        self._send_pending = False
         self._devices.clear()
         self._selected_device = None
         self._clicked_address = None
@@ -1157,7 +1375,7 @@ class MainWindow(QMainWindow):
         self.filter_input.clear()
         self._apply_mode_spec()
         self._sync_mode_buttons()
-        self.statusBar().showMessage(self._spec.mode_message, 5000)
+        self._show_mode_status(self._spec.mode_message)
         if self._mode == "serial":
             if self._serial_ready:
                 self._serial_worker.refresh_ports()
@@ -1197,6 +1415,7 @@ class MainWindow(QMainWindow):
         self.device_list.setToolTip("再点一次已选中的客户端可取消选择，之后的发送回到群发" if spec.key == "tcp_server" else "")
         self.hint.setText(spec.hint)
         self.scan_button.setText(spec.scan_text)
+        self._update_radio_warning()
         QTimer.singleShot(0, lambda: self.workspace_splitter.setSizes(spec.splitter_sizes))
         self._refresh_device_list()
         self._update_connection_card()
@@ -1291,14 +1510,24 @@ class MainWindow(QMainWindow):
         self.read_button.setEnabled(gatt and connected and bool(self._selected_characteristic()))
         self.subscribe_button.setEnabled(gatt and connected and bool(self._selected_characteristic()))
         self.write_characteristic.setEnabled(gatt and connected and self.write_characteristic.count() > 0)
-        # 没有可发送的对象时禁用发送：TCP 服务端尚无客户端，UDP 既没有目标地址也没收到过数据
+        # 没有可发送的对象时不能发送：TCP 服务端尚无客户端，UDP 既没有目标地址也没收到过数据
         sendable = {
             "tcp_server": bool(self._devices),
             "udp": bool(self.udp_target_host_input.currentText().strip() or self._devices),
         }.get(self._mode, True)
-        self.send_button.setEnabled(
-            connected and not connecting and sendable and (not gatt or bool(self.write_characteristic.currentData()))
+        can_send = (
+            connected and not connecting and sendable
+            and (not gatt or bool(self.write_characteristic.currentData()))
         )
+        looping = self._auto_send_timer.isActive()
+        if looping and not can_send:
+            # 已经没有可发送的对象（例如客户端全部断开），再定时发只会每次报错
+            self._stop_auto_send()
+            looping = False
+        # 循环发送期间按钮变成“停止”，所以上一条还没发完时也要能点
+        self.send_button.setText("停止循环发送" if looping else "发送数据")
+        self.send_button.setEnabled(looping or (can_send and not self._send_pending))
+        self.auto_send.setEnabled(can_send)
         characteristic = self._selected_characteristic()
         properties = self._characteristic_properties.get(characteristic, []) if characteristic else []
         if gatt and characteristic and "read" not in properties:
@@ -1316,6 +1545,7 @@ class MainWindow(QMainWindow):
         return int(text.split()[-1])
 
     def closeEvent(self, event) -> None:
+        self._auto_send_timer.stop()
         running_threads = []
         for thread, worker in self._worker_threads:
             if thread.isRunning():

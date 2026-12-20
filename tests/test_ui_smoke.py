@@ -1,17 +1,23 @@
 from __future__ import annotations
 
+import json
 import socket
+import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
-from PySide6.QtCore import QEventLoop, QPoint, QTimer, Qt
+from PySide6.QtCore import QEventLoop, QPoint, QTimer, Qt, QUrl
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 
 from app.ble.models import CharacteristicInfo, DeviceInfo, ServiceInfo
-from app.ui.main_window import MainWindow
-from app.ui.widgets import ToggleSwitch
+from app.ble.radio import RADIO_HINTS, RADIO_MISSING, RADIO_OFF, RADIO_ON, RadioWatcher
+from app.config import resource_dir
+from app.core.settings_store import SettingsStore
+from app.ui.main_window import BLUETOOTH_SETTINGS_URL, MainWindow
+from app.ui.widgets import FittingScrollArea, ToggleSwitch
 
 
 class EchoServer(threading.Thread):
@@ -57,6 +63,18 @@ class MainWindowSmokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self) -> None:
+        # 连接成功会把地址历史写进程序目录下的设置文件，测试里改到临时目录，不碰真实的那一份
+        self._settings_dir = tempfile.TemporaryDirectory()
+        patcher = patch("app.ui.main_window.application_dir", return_value=Path(self._settings_dir.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._settings_dir.cleanup)
+
+    @property
+    def settings_file(self) -> Path:
+        return Path(self._settings_dir.name) / "settings.json"
 
     def _wait_until(self, predicate, timeout_ms: int = 5000) -> bool:
         loop = QEventLoop()
@@ -143,6 +161,398 @@ class MainWindowSmokeTests(unittest.TestCase):
         finally:
             window.close()
             self.app.processEvents()
+
+    def _settle_radio(self, window: MainWindow) -> None:
+        """等后台线程报告一次真实的电脑蓝牙状态，之后测试里设置的状态才不会被它覆盖。"""
+        self._wait_until(lambda: window._ble_ready and window._radio_state is not None)
+
+    def test_radio_warning_shows_only_in_ble_mode_when_bluetooth_unavailable(self) -> None:
+        window = MainWindow()
+        try:
+            window.show()
+            self._settle_radio(window)
+            window._on_radio_state(RADIO_ON)
+            self.assertTrue(window.radio_warning.isHidden())
+
+            window._on_radio_state(RADIO_OFF)
+            self.assertFalse(window.radio_warning.isHidden())
+            self.assertIn("电脑蓝牙未开启", window.radio_warning.text())
+            self.assertIn(BLUETOOTH_SETTINGS_URL, window.radio_warning.text())
+            self.assertEqual(window.statusBar().currentMessage(), RADIO_HINTS[RADIO_OFF])
+            # 使用过程中才关掉蓝牙时留一条记录
+            self.assertIn("电脑蓝牙未开启", window.console.toPlainText())
+
+            window._on_radio_state(RADIO_MISSING)
+            self.assertIn("未检测到蓝牙适配器", window.radio_warning.text())
+            self.assertNotIn(BLUETOOTH_SETTINGS_URL, window.radio_warning.text())
+
+            window._switch_mode("serial")
+            self.assertTrue(window.radio_warning.isHidden())
+            window._switch_mode("ble")
+            self.assertFalse(window.radio_warning.isHidden())
+            self.assertEqual(window.statusBar().currentMessage(), RADIO_HINTS[RADIO_MISSING])
+
+            # 打开蓝牙后提示条自动消失
+            window._on_radio_state(RADIO_ON)
+            self.assertTrue(window.radio_warning.isHidden())
+            self.assertIn("电脑蓝牙已开启", window.console.toPlainText())
+        finally:
+            window.close()
+            self.app.processEvents()
+
+    def test_radio_warning_link_opens_bluetooth_settings(self) -> None:
+        window = MainWindow()
+        try:
+            window.show()
+            self._settle_radio(window)
+            window._on_radio_state(RADIO_OFF)
+            with patch("app.ui.main_window.QDesktopServices.openUrl") as open_url:
+                window.radio_warning.linkActivated.emit(BLUETOOTH_SETTINGS_URL)
+            open_url.assert_called_once_with(QUrl("ms-settings:bluetooth"))
+        finally:
+            window.close()
+            self.app.processEvents()
+
+    def test_scan_is_blocked_when_bluetooth_is_off(self) -> None:
+        # 启动时电脑蓝牙就是关着的：提示条直接出现，点“开始扫描”不会真的去扫描
+        with patch.object(RadioWatcher, "state", AsyncMock(return_value=RADIO_OFF)):
+            window = MainWindow()
+            try:
+                window.show()
+                self._settle_radio(window)
+                self.assertEqual(window._radio_state, RADIO_OFF)
+                self.assertFalse(window.radio_warning.isHidden())
+
+                QTest.mouseClick(window.scan_button, Qt.LeftButton)
+                self._wait_until(lambda: "无法扫描" in window.console.toPlainText())
+                self.assertTrue(self._wait_until(lambda: window.scan_button.isEnabled()))
+                self.assertEqual(window.scan_button.text(), "开始扫描")
+
+                console = window.console.toPlainText()
+                self.assertIn("无法扫描：电脑蓝牙未开启", console)
+                # 没有真正扫描，所以不能提示“扫描完成，未发现设备”
+                self.assertNotIn("未发现蓝牙设备", console)
+                self.assertNotIn("扫描完成", window.statusBar().currentMessage())
+            finally:
+                window.close()
+                self.app.processEvents()
+
+    def _wait_for_network(self, window: MainWindow) -> None:
+        """切到网络模式，并等后台报告完本机地址，之后的测试才不会被它干扰。"""
+        self.assertTrue(self._wait_until(lambda: window._network_ready))
+        window._switch_mode("network")
+        self.assertTrue(self._wait_until(
+            lambda: not window.local_ip_label.text().startswith("本机 IP：检测中")
+        ))
+
+    @staticmethod
+    def _items(combo) -> list[str]:
+        return [combo.itemText(index) for index in range(combo.count())]
+
+    @staticmethod
+    def _report_write_result(window: MainWindow):
+        """定时发送测试用的后台替身：每写完一次就回报结果，界面才会发下一条。"""
+        def write(target, data, _response):
+            window._ble_worker.write_result.emit(target, True, "ok", data)
+
+        return write
+
+    def test_append_newline_option(self) -> None:
+        window = MainWindow()
+        try:
+            self._wait_until(lambda: window._ble_ready)
+            window.write_characteristic.addItem("UART", "char-1")
+            window._connected_device = DeviceInfo("AA:BB", "Sensor")
+            window.data_format.setCurrentText("UTF-8 文本")
+            window.send_input.setPlainText("AT")
+            with patch.object(window._ble_worker, "write") as write:
+                window._send_data()
+                write.assert_called_with("char-1", b"AT", True)
+
+                # 文本和十六进制都会在末尾加上回车换行
+                window.append_newline.setChecked(True)
+                window._send_data()
+                write.assert_called_with("char-1", b"AT\r\n", True)
+                window.data_format.setCurrentText("十六进制")
+                window.send_input.setPlainText("AA BB")
+                window._send_data()
+                write.assert_called_with("char-1", b"\xaa\xbb\r\n", True)
+
+                # 内容为空时只发送回车换行
+                window.send_input.clear()
+                window._send_data()
+                write.assert_called_with("char-1", b"\r\n", True)
+            self.assertEqual(write.call_count, 4)
+
+            # 追加的部分也算在上限里，提示里要说明
+            window.data_format.setCurrentText("UTF-8 文本")
+            window.send_input.setPlainText("x" * 512)
+            with patch("app.ui.main_window.QMessageBox.warning") as warning:
+                window._send_data()
+            warning.assert_called_once()
+            self.assertIn("512", warning.call_args.args[-1])
+            self.assertIn("\\r\\n", warning.call_args.args[-1])
+        finally:
+            window.close()
+            self.app.processEvents()
+
+    def test_auto_send_repeats_until_stopped(self) -> None:
+        window = MainWindow()
+        try:
+            window.show()
+            self._wait_until(lambda: window._ble_ready)
+            window.write_characteristic.addItem("UART", "char-1")
+            # 没连接时不能开启定时发送
+            self.assertFalse(window.auto_send.isEnabled())
+            window._ble_worker.connected.emit(True, "AA:BB", "Sensor")
+            self.assertTrue(window.auto_send.isEnabled())
+
+            window.auto_send_interval.setValue(50)
+            window.data_format.setCurrentText("UTF-8 文本")
+            window.send_input.setPlainText("x")
+            with patch.object(window._ble_worker, "write", side_effect=self._report_write_result(window)) as write:
+                window.auto_send.setChecked(True)
+                self.assertEqual(window._auto_send_timer.interval(), 50)
+                self.assertEqual(window.send_button.text(), "停止循环发送")
+                self.assertEqual(window.send_button.isEnabled(), True)
+                self.assertIn("已开始定时发送：每 50 ms 一次", window.console.toPlainText())
+                self.assertTrue(self._wait_until(lambda: write.call_count >= 3))
+                self.assertEqual(int(window.tx_count.text().split()[-1]), write.call_count)
+
+                # 发送途中改间隔即时生效
+                window.auto_send_interval.setValue(200)
+                self.assertEqual(window._auto_send_timer.interval(), 200)
+
+                # 上一条还没发完时跳过这一次，不让发送请求堆积
+                window._send_pending = True
+                sent_before = write.call_count
+                QTest.qWait(450)
+                self.assertEqual(write.call_count, sent_before)
+                self.assertEqual(window.send_button.text(), "停止循环发送")  # 这期间仍然可以停止
+                window._send_pending = False
+                self.assertTrue(self._wait_until(lambda: write.call_count > sent_before))
+
+                # 再点一次发送按钮就是停止
+                QTest.mouseClick(window.send_button, Qt.LeftButton)
+                self.assertFalse(window._auto_send_timer.isActive())
+                self.assertFalse(window.auto_send.isChecked())
+                self.assertEqual(window.send_button.text(), "发送数据")
+                self.assertIn("已停止定时发送", window.console.toPlainText())
+
+            # 断开连接后自动停止，并且不会留到下一次连接
+            with patch.object(window._ble_worker, "write"):
+                window.auto_send.setChecked(True)
+                self.assertTrue(window._auto_send_timer.isActive())
+                window._ble_worker.connected.emit(False, "", "")
+                self.assertFalse(window._auto_send_timer.isActive())
+                self.assertFalse(window.auto_send.isChecked())
+                self.assertFalse(window.auto_send.isEnabled())
+        finally:
+            window.close()
+            self.app.processEvents()
+
+    def test_auto_send_stops_when_content_becomes_invalid(self) -> None:
+        window = MainWindow()
+        try:
+            window.show()
+            self._wait_until(lambda: window._ble_ready)
+            window.write_characteristic.addItem("UART", "char-1")
+            window._ble_worker.connected.emit(True, "AA:BB", "Sensor")
+            window.auto_send_interval.setValue(50)
+            window.data_format.setCurrentText("UTF-8 文本")
+            window.send_input.setPlainText("x")
+            with patch.object(
+                window._ble_worker, "write", side_effect=self._report_write_result(window)
+            ) as write, patch("app.ui.main_window.QMessageBox.warning") as warning:
+                window.auto_send.setChecked(True)
+                self.assertTrue(self._wait_until(lambda: write.call_count >= 2))
+                window.send_input.clear()  # 定时发送途中内容被清空
+                self.assertTrue(self._wait_until(lambda: warning.call_count))
+                # 提示一次后就停下，不会每到点再弹一次
+                QTest.qWait(250)
+                self.assertEqual(warning.call_count, 1)
+            self.assertFalse(window._auto_send_timer.isActive())
+            self.assertFalse(window.auto_send.isChecked())
+        finally:
+            window.close()
+            self.app.processEvents()
+
+    def test_auto_send_stops_when_no_client_is_left(self) -> None:
+        window = MainWindow()
+        try:
+            self._open_tcp_server(window)
+            window.auto_send_interval.setValue(50)
+            window.send_input.setPlainText("x")
+            with patch.object(window._network_worker, "write"):
+                window.auto_send.setChecked(True)
+                self.assertTrue(window._auto_send_timer.isActive())
+                window._network_worker.devices_updated.emit([])
+            self.assertFalse(window._auto_send_timer.isActive())
+            self.assertFalse(window.auto_send.isChecked())
+        finally:
+            window._network_worker.connected.emit(False, "", "")
+            window.close()
+            self.app.processEvents()
+
+    def test_address_history_is_saved_and_restored(self) -> None:
+        window = MainWindow()
+        try:
+            self._wait_for_network(window)
+
+            def use_tcp_client(host: str, port: int) -> None:
+                window.remote_host_input.setCurrentText(host)
+                window.remote_port_input.setValue(port)
+                window._network_worker.connected.emit(True, f"{host}:{port}", "TCP 客户端")
+                window._network_worker.connected.emit(False, "", "")
+
+            use_tcp_client("192.168.1.8", 9000)
+            use_tcp_client("10.0.0.9", 9001)
+            # 最近使用的排在最前面
+            self.assertEqual(self._items(window.remote_host_input), ["10.0.0.9", "192.168.1.8"])
+            use_tcp_client("192.168.1.8", 9000)
+            self.assertEqual(self._items(window.remote_host_input), ["192.168.1.8", "10.0.0.9"])
+            # 调整顺序不能改动输入框里的地址
+            self.assertEqual(window.remote_host_input.currentText(), "192.168.1.8")
+            for index in range(12):
+                use_tcp_client(f"10.1.{index}.1", 7000 + index)
+            # 每个下拉框最多记住 10 个，最久没用的先被挤掉
+            self.assertEqual(window.remote_host_input.count(), 10)
+            self.assertEqual(self._items(window.remote_host_input)[0], "10.1.11.1")
+            self.assertNotIn("192.168.1.8", self._items(window.remote_host_input))
+
+            window.protocol_combo.setCurrentIndex(1)
+            window.listen_address_input.setCurrentText("127.0.0.1")
+            window.listen_port_input.setValue(9100)
+            window._network_worker.connected.emit(True, "127.0.0.1:9100", "TCP 服务端")
+            window._network_worker.connected.emit(False, "", "")
+
+            window.protocol_combo.setCurrentIndex(2)
+            window.udp_bind_address_input.setCurrentText("127.0.0.1")
+            window.udp_bind_port_input.setValue(9200)
+            window.udp_target_host_input.setCurrentText("192.168.1.9")
+            window.udp_target_port_input.setValue(9201)
+            window._network_worker.connected.emit(True, "127.0.0.1:9200", "UDP")
+            window._network_worker.connected.emit(False, "", "")
+        finally:
+            window.close()
+            self.app.processEvents()
+
+        saved = json.loads(self.settings_file.read_text(encoding="utf-8"))["network"]
+        self.assertEqual(saved["history"]["remote_host"][0], "10.1.11.1")
+        # 自动检测到的本机地址不进历史，下次启动会重新检测；手动填写的才会
+        self.assertEqual(saved["history"]["listen_address"], ["127.0.0.1"])
+        self.assertEqual(saved["history"]["udp_bind_address"], ["127.0.0.1"])
+        self.assertEqual(saved["history"]["udp_target_host"], ["192.168.1.9"])
+        self.assertEqual(
+            saved["last"],
+            {
+                "tcp_client": {"protocol": "tcp_client", "host": "10.1.11.1", "port": 7011},
+                "tcp_server": {"protocol": "tcp_server", "host": "127.0.0.1", "port": 9100},
+                "udp": {
+                    "protocol": "udp", "host": "127.0.0.1", "port": 9200,
+                    "target_host": "192.168.1.9", "target_port": 9201,
+                },
+            },
+        )
+
+        # 下次启动：历史和上次用的地址都回来了
+        restored = MainWindow()
+        try:
+            self._wait_for_network(restored)  # 回环地址不在检测列表里，但不能因此被改掉
+            self.assertEqual(self._items(restored.remote_host_input)[0], "10.1.11.1")
+            self.assertEqual(restored.remote_host_input.count(), 10)
+            self.assertEqual(
+                restored._network_options(), {"protocol": "tcp_client", "host": "10.1.11.1", "port": 7011}
+            )
+            restored.protocol_combo.setCurrentIndex(1)
+            self.assertEqual(
+                restored._network_options(), {"protocol": "tcp_server", "host": "127.0.0.1", "port": 9100}
+            )
+            self.assertIn("127.0.0.1", self._items(restored.listen_address_input))
+            restored.protocol_combo.setCurrentIndex(2)
+            self.assertEqual(
+                restored._network_options(),
+                {
+                    "protocol": "udp", "host": "127.0.0.1", "port": 9200,
+                    "target_host": "192.168.1.9", "target_port": 9201,
+                },
+            )
+        finally:
+            restored.close()
+            self.app.processEvents()
+
+    def test_stale_bind_address_falls_back_unless_the_user_changed_it(self) -> None:
+        # 上次绑定在一块现在已经不存在的网卡地址上
+        self.settings_file.write_text(json.dumps({"network": {"history": {}, "last": {
+            "tcp_server": {"protocol": "tcp_server", "host": "192.0.2.10", "port": 9100},
+        }}}), encoding="utf-8")
+
+        window = MainWindow()
+        try:
+            self.assertEqual(window.listen_address_input.currentText(), "192.0.2.10")
+            # 用户在检测完成前改过地址：以用户为准
+            window.listen_address_input.setCurrentText("127.0.0.1")
+            window._on_local_addresses(["192.168.1.20"])
+            self.assertEqual(window.listen_address_input.currentText(), "127.0.0.1")
+        finally:
+            window.close()
+            self.app.processEvents()
+
+        window = MainWindow()
+        try:
+            # 用户没改过：退回监听全部地址，并说明原因
+            window._on_local_addresses(["192.168.1.20"])
+            self.assertEqual(window.listen_address_input.currentText(), "0.0.0.0")
+            self.assertIn("192.0.2.10 已不是本机地址", window.statusBar().currentMessage())
+        finally:
+            window.close()
+            self.app.processEvents()
+
+    def test_unwritable_settings_are_reported_once(self) -> None:
+        window = MainWindow()
+        try:
+            self._wait_for_network(window)
+            window.remote_host_input.setCurrentText("192.168.1.8")
+            with patch.object(SettingsStore, "set", return_value=False):
+                for port in (9000, 9001):
+                    window.remote_port_input.setValue(port)
+                    window._network_worker.connected.emit(True, f"192.168.1.8:{port}", "TCP 客户端")
+                    window._network_worker.connected.emit(False, "", "")
+            self.assertEqual(window.console.toPlainText().count("地址历史无法保存"), 1)
+            # 写不进文件不影响本次使用：下拉框里照样记得
+            self.assertEqual(window.remote_host_input.count(), 1)
+        finally:
+            window.close()
+            self.app.processEvents()
+
+    def test_right_column_never_overlaps(self) -> None:
+        # 右侧这一列在默认窗口高度下刚好放满：给发送面板加控件时很容易又放不下，控件会叠在一起。
+        # 控件的内边距和边框来自样式表，所以这里要按真实的样式来量
+        window = MainWindow()
+        self.app.setStyleSheet((resource_dir() / "resources" / "styles.qss").read_text(encoding="utf-8"))
+        try:
+            window.show()
+            scroll = window.findChild(FittingScrollArea)
+            for mode in ("ble", "serial"):
+                if window._mode != mode:
+                    window._switch_mode(mode)
+                for width, height in ((1280, 800), (1080, 680)):
+                    with self.subTest(mode=mode, size=(width, height)):
+                        window.resize(width, height)
+                        QTest.qWait(300)
+                        self.assertFalse(scroll.horizontalScrollBar().isVisible())
+                        if height == 800:
+                            # 默认尺寸下不该出现滚动条；缩到最小时 BLE 模式放不下，改成可以滚动
+                            self.assertFalse(scroll.verticalScrollBar().isVisible())
+                        layout = window.data_panel.layout()
+                        for index in range(layout.count()):
+                            panel = layout.itemAt(index).widget()
+                            self.assertGreaterEqual(panel.height(), panel.minimumSizeHint().height())
+                            self.assertLessEqual(panel.geometry().bottom(), window.data_panel.height())
+        finally:
+            window.close()
+            self.app.processEvents()
+            self.app.setStyleSheet("")
 
     def test_switch_to_serial_mode(self) -> None:
         window = MainWindow()
@@ -351,10 +761,25 @@ class MainWindowSmokeTests(unittest.TestCase):
             self.assertIn("512", warning.call_args.args[-1])
 
             window._connected_device = None
+            window._switch_mode("serial")
+            window._connected_device = DeviceInfo("COM3", "COM3")
+            with patch.object(window._serial_worker, "write") as serial_write:
+                # 串口和 TCP 一样，单次最多 64 KB
+                window.send_input.setPlainText("x" * 65536)
+                window._send_data()
+            serial_write.assert_called_once_with("SERIAL", b"x" * 65536, False)
+            with patch("app.ui.main_window.QMessageBox.warning") as warning:
+                window.send_input.setPlainText("x" * 65537)
+                window._send_data()
+            warning.assert_called_once()
+            self.assertIn("65536", warning.call_args.args[-1])
+
+            window._connected_device = None
             window._switch_mode("network")
             window.remote_host_input.setCurrentText("10.0.0.1")
             window._connected_device = DeviceInfo("10.0.0.1:8080", "TCP 客户端")
             with patch.object(window._network_worker, "write") as write:
+                window.send_input.setPlainText("x" * 600)
                 window._send_data()
             write.assert_called_once_with("", b"x" * 600, False)
         finally:

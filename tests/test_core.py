@@ -18,7 +18,7 @@ from app.core.data_utils import (
     parse_payload,
 )
 from app.core.device_filter import matches_name_filter
-from app.core.network_utils import is_ip_address, local_ipv4_addresses
+from app.core.network_utils import is_ip_address, is_local_address, local_ipv4_addresses
 from app.core.traffic_logger import TrafficLogger
 
 
@@ -66,6 +66,13 @@ class NetworkUtilsTests(unittest.TestCase):
         self.assertTrue(is_ip_address("::1"))
         self.assertFalse(is_ip_address("192.168.1"))
         self.assertFalse(is_ip_address("localhost"))
+
+    def test_is_local_address_tries_to_bind(self) -> None:
+        self.assertTrue(is_local_address("0.0.0.0"))
+        self.assertTrue(is_local_address("127.0.0.1"))
+        # 不属于本机的地址绑不上；192.0.2.0/24 留作文档用途，不会是本机地址
+        self.assertFalse(is_local_address("192.0.2.1"))
+        self.assertFalse(is_local_address("not-an-ip"))
 
     def test_local_addresses_prefer_default_route_and_skip_loopback(self) -> None:
         probe = SimpleNamespace(

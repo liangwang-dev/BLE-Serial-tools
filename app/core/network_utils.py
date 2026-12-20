@@ -34,6 +34,22 @@ def local_ipv4_addresses() -> list[str]:
     return [address for address in addresses if _is_lan_address(address)]
 
 
+def is_local_address(address: str) -> bool:
+    """这个地址现在能否在本机上绑定，用来判断保存下来的监听 / 绑定地址是否还有效。
+
+    比对照检测列表可靠：没有默认路由的网卡（例如直连设备的 USB 网卡）可能检测不到，但地址照样能绑定。
+    """
+    try:
+        family, socktype, proto, _canonical, sockaddr = socket.getaddrinfo(
+            address, 0, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+        )[0]
+        with socket.socket(family, socktype, proto) as probe:
+            probe.bind(sockaddr)
+    except (OSError, UnicodeError, ValueError):
+        return False
+    return True
+
+
 def _is_lan_address(address: str) -> bool:
     try:
         ip = ipaddress.ip_address(address)

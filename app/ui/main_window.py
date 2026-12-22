@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+from dataclasses import replace
 from datetime import datetime
 
 from PySide6.QtCore import QSize, QTimer, Qt, QUrl
@@ -36,7 +37,7 @@ from app.ble.worker import BleWorker
 from app.config import APP_NAME, APP_VERSION, application_dir, resource_dir
 from app.core.data_utils import DISPLAY_FORMATS, bytes_to_hex, bytes_to_preview, format_payload, parse_payload
 from app.core.device_filter import matches_name_filter
-from app.core.network_utils import is_ip_address, is_local_address
+from app.core.network_utils import LocalAddressInfo, is_ip_address, is_local_address
 from app.core.settings_store import SettingsStore
 from app.core.traffic_logger import LOG_ERROR_PREFIX, TrafficLogger
 from app.transport.base import WorkerThread
@@ -50,6 +51,7 @@ ROLE_ADDRESS = Qt.UserRole + 1
 ROLE_KIND = Qt.UserRole + 2
 ROLE_UUID = Qt.UserRole + 3
 ROLE_PROPERTIES = Qt.UserRole + 4
+ROLE_LOCAL_AUTO = Qt.UserRole + 5
 
 CONSOLE_SOFT_LIMIT = 4000     # 监视器行数超过后，一次性裁掉最旧的一半
 CONSOLE_KEEP_LINES = 2000
@@ -86,6 +88,7 @@ class MainWindow(QMainWindow):
         self._spec: ModeSpec = MODE_SPECS[self._mode]
         self._radio_state: str | None = None     # 电脑蓝牙射频的状态，由 BLE 后台线程报告
         self._local_addresses: list[str] = []
+        self._local_address_infos: list[LocalAddressInfo] = []
         self._ble_ready = False
         self._serial_ready = False
         self._network_ready = False
@@ -224,7 +227,8 @@ class MainWindow(QMainWindow):
         self.udp_target_host_input = self._build_address_combo("留空则回复给最近一次收到数据的来源")
         self.udp_target_port_input = self._build_port_input()
         for combo in (self.listen_address_input, self.udp_bind_address_input):
-            combo.addItem("0.0.0.0")
+            combo.addItem("0.0.0.0", "0.0.0.0")
+            combo.setItemData(0, "监听全部网卡（推荐，一般无需指定具体 IP）", Qt.ToolTipRole)
             combo.setCurrentText("0.0.0.0")
         self._restore_network_settings()
 
@@ -249,6 +253,10 @@ class MainWindow(QMainWindow):
         self.local_ip_label.setWordWrap(True)
         self.local_ip_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.local_ip_label)
+        self.show_all_adapters_toggle = QCheckBox("显示全部网卡")
+        self.show_all_adapters_toggle.setToolTip("默认只列出当前联网的物理网卡；勾选后显示虚拟网卡和已断开的网卡")
+        self.show_all_adapters_toggle.toggled.connect(self._on_show_all_adapters_toggled)
+        layout.addWidget(self.show_all_adapters_toggle)
         panel.hide()
         return panel
 
@@ -958,8 +966,25 @@ class MainWindow(QMainWindow):
             "target_port": self.udp_target_port_input.value() if target_host else 0,
         }
 
+    @staticmethod
+    def _combo_item_value(combo: QComboBox, index: int) -> str:
+        """下拉框条目对应的真实地址：优先取条目数据，手动填写的纯文本条目回退到文字。"""
+        data = combo.itemData(index)
+        if isinstance(data, str) and data:
+            return data
+        return combo.itemText(index).strip()
+
+    @classmethod
+    def _combo_address(cls, combo: QComboBox) -> str:
+        index = combo.currentIndex()
+        if index >= 0 and combo.itemText(index) == combo.currentText():
+            data = combo.itemData(index)
+            if isinstance(data, str) and data:
+                return data
+        return combo.currentText().strip()
+
     def _bind_address(self, combo: QComboBox, label: str) -> str:
-        address = combo.currentText().strip() or "0.0.0.0"
+        address = self._combo_address(combo) or "0.0.0.0"
         if not is_ip_address(address):
             raise ValueError(f"{label}无效：{address}")
         return address
@@ -975,7 +1000,13 @@ class MainWindow(QMainWindow):
 
     def _remember_choices(self) -> None:
         """把这次填写的地址留在下拉框里，下次可以直接选择；再连同历史一起写入设置文件。"""
-        for combo, _key, _skip_detected in self._address_fields():
+        for combo, _key, skip_detected in self._address_fields():
+            if skip_detected:
+                address = self._combo_address(combo)
+                if not address or address == "0.0.0.0" or address in self._local_addresses:
+                    continue
+                self._remember_manual_bind_address(combo, address)
+                continue
             text = combo.currentText().strip()
             if not text:
                 continue
@@ -990,13 +1021,25 @@ class MainWindow(QMainWindow):
             combo.setCurrentText(text)
         self._save_network_settings()
 
+    @classmethod
+    def _remember_manual_bind_address(cls, combo: QComboBox, address: str) -> None:
+        for index in range(combo.count() - 1, -1, -1):
+            if cls._combo_item_value(combo, index) == address:
+                combo.removeItem(index)
+        position = 1 if combo.count() and combo.itemText(0) == "0.0.0.0" else 0
+        combo.insertItem(position, address, address)
+        combo.setItemData(position, f"手动填写：{address}", Qt.ToolTipRole)
+        while combo.count() > ADDRESS_HISTORY_LIMIT:
+            combo.removeItem(combo.count() - 1)
+        combo.setCurrentIndex(position)
+
     def _save_network_settings(self) -> None:
         """保存地址历史和这次连接用的地址。自动检测到的本机地址不存，下次启动会重新检测。"""
         detected = {"0.0.0.0", *self._local_addresses}
         history = {
             key: [
-                combo.itemText(index) for index in range(combo.count())
-                if not (skip_detected and combo.itemText(index) in detected)
+                self._combo_item_value(combo, index) for index in range(combo.count())
+                if not (skip_detected and self._combo_item_value(combo, index) in detected)
             ]
             for combo, key, skip_detected in self._address_fields()
         }
@@ -1031,7 +1074,7 @@ class MainWindow(QMainWindow):
         self._restore_text(self.udp_target_host_input, udp, "target_host")
         self._restore_port(self.udp_target_port_input, udp, "target_port")
         self._restored_bind_addresses = {
-            combo: combo.currentText() for combo in (self.listen_address_input, self.udp_bind_address_input)
+            combo: self._combo_address(combo) for combo in (self.listen_address_input, self.udp_bind_address_input)
         }
 
     @staticmethod
@@ -1055,24 +1098,127 @@ class MainWindow(QMainWindow):
             self.network_pages.setCurrentIndex(self.protocol_combo.currentIndex())
             self.protocol_combo.blockSignals(False)
 
-    def _on_local_addresses(self, addresses: list[str]) -> None:
-        # 检测到的地址可能已经失效，重建下拉框时不保留；手动填写过的地址则保留
-        detected = {"0.0.0.0", *self._local_addresses, *addresses}
-        self._local_addresses = list(addresses)
+    def _on_show_all_adapters_toggled(self, _checked: bool) -> None:
+        self._refresh_local_ip_ui(check_restored=False)
+
+    def _on_local_addresses(self, addresses: list) -> None:
+        infos: list[LocalAddressInfo] = []
+        for item in addresses or []:
+            if isinstance(item, LocalAddressInfo):
+                infos.append(item)
+            elif isinstance(item, str) and item.strip():
+                # 兼容旧调用方式和没有网卡详情的回退路径
+                infos.append(LocalAddressInfo(address=item.strip()))
+        if infos and not any(info.is_primary for info in infos):
+            infos[0] = replace(infos[0], is_primary=True)
+        self._local_address_infos = infos
+        self._local_addresses = [info.address for info in infos]
+        self._refresh_local_ip_ui(check_restored=True)
+
+    @staticmethod
+    def _adapter_detail(info: LocalAddressInfo) -> str:
+        return " · ".join(part for part in (info.adapter, info.status) if part)
+
+    @classmethod
+    def _local_option_text(cls, info: LocalAddressInfo) -> str:
+        if not info.adapter and not info.status:
+            return info.address
+        parts = [info.adapter or "本机网卡", info.address, info.status or ("已连接" if info.is_up else "已断开")]
+        if info.is_primary:
+            parts.append("当前")
+        if info.is_virtual:
+            parts.append("虚拟")
+        return " · ".join(parts)
+
+    @staticmethod
+    def _local_option_tooltip(info: LocalAddressInfo) -> str:
+        lines = [info.adapter or "本机网卡", f"IPv4：{info.address}"]
+        if info.status:
+            lines.append(f"状态：{info.status}")
+        if info.description and info.description != info.adapter:
+            lines.append(f"描述：{info.description}")
+        if info.is_primary:
+            lines.append("当前默认出口")
+        if info.is_virtual:
+            lines.append("虚拟网卡（默认不显示）")
+        return "\n".join(lines)
+
+    def _visible_local_infos(self) -> list[LocalAddressInfo]:
+        if self.show_all_adapters_toggle.isChecked():
+            return list(self._local_address_infos)
+        visible = [info for info in self._local_address_infos if not info.is_virtual and info.is_up]
+        primary = next((info for info in self._local_address_infos if info.is_primary), None)
+        if primary is not None and primary not in visible:
+            visible.insert(0, primary)
+        visible.sort(key=lambda info: (not info.is_primary, info.is_virtual, not info.is_up))
+        return visible
+
+    def _refresh_local_ip_ui(self, check_restored: bool) -> None:
+        visible = self._visible_local_infos()
         for combo in (self.listen_address_input, self.udp_bind_address_input):
-            typed = [combo.itemText(index) for index in range(combo.count()) if combo.itemText(index) not in detected]
-            current = combo.currentText()
-            combo.clear()
-            combo.addItem("0.0.0.0")
-            combo.addItems([*self._local_addresses, *typed])
-            combo.setCurrentText(current)
-            # 上次用的绑定地址可能已不是本机地址（例如换了网络）：只要用户还没改过，就退回监听全部地址。
-            # 实际绑定一下来判断，检测列表里没有的地址（回环、没检测到的网卡）不能误判成失效
+            self._refresh_bind_combo(combo, visible, check_restored)
+        self._update_local_ip_label()
+
+    def _refresh_bind_combo(self, combo: QComboBox, visible: list[LocalAddressInfo], check_restored: bool) -> None:
+        current = self._combo_address(combo)
+        detected = {info.address for info in self._local_address_infos}
+        typed: list[str] = []
+        for index in range(combo.count()):
+            if combo.itemData(index, ROLE_LOCAL_AUTO):
+                continue
+            address = self._combo_item_value(combo, index)
+            if not address or address == "0.0.0.0" or address in detected or address in typed:
+                continue
+            typed.append(address)
+        combo.clear()
+        combo.addItem("0.0.0.0", "0.0.0.0")
+        combo.setItemData(0, "监听全部网卡（推荐，一般无需指定具体 IP）", Qt.ToolTipRole)
+        for info in visible:
+            index = combo.count()
+            combo.addItem(self._local_option_text(info), info.address)
+            combo.setItemData(index, self._local_option_tooltip(info), Qt.ToolTipRole)
+            combo.setItemData(index, True, ROLE_LOCAL_AUTO)
+        for address in typed:
+            index = combo.count()
+            combo.addItem(address, address)
+            combo.setItemData(index, f"手动填写：{address}", Qt.ToolTipRole)
+        if current:
+            index = combo.findData(current)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+            else:
+                combo.setCurrentText(current)
+        else:
+            combo.setCurrentText("")
+        if check_restored:
             restored = self._restored_bind_addresses.pop(combo, None)
-            if restored is not None and current == restored and not is_local_address(restored):
-                combo.setCurrentText("0.0.0.0")
+            if restored is not None and self._combo_address(combo) == restored and not is_local_address(restored):
+                combo.setCurrentIndex(0)
                 self.statusBar().showMessage(f"上次的绑定地址 {restored} 已不是本机地址，改为 0.0.0.0", 8000)
-        self.local_ip_label.setText("本机 IP：" + ("、".join(self._local_addresses) or "未检测到"))
+
+    def _update_local_ip_label(self) -> None:
+        infos = self._local_address_infos
+        if not infos:
+            self.local_ip_label.setText("本机 IP：未检测到")
+            self.local_ip_label.setToolTip("未检测到可用的本机 IPv4 地址")
+            return
+        primary = next((info for info in infos if info.is_primary), None)
+        display = primary or next((info for info in infos if not info.is_virtual and info.is_up), None) or infos[0]
+        detail = self._adapter_detail(display)
+        self.local_ip_label.setText(f"本机 IP：{display.address}" + (f"（{detail}）" if detail else ""))
+        lines = []
+        for info in infos:
+            detail = self._adapter_detail(info)
+            flags = []
+            if info.is_primary:
+                flags.append("当前默认出口")
+            if info.is_virtual:
+                flags.append("虚拟网卡")
+            line = f"• {info.address}" + (f" · {detail}" if detail else "")
+            if flags:
+                line += f"（{'，'.join(flags)}）"
+            lines.append(line)
+        self.local_ip_label.setToolTip("全部网卡：\n" + "\n".join(lines))
 
     def _on_connection_busy(self, busy: bool) -> None:
         if self.sender() is not self._worker:

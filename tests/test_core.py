@@ -18,7 +18,14 @@ from app.core.data_utils import (
     parse_payload,
 )
 from app.core.device_filter import matches_name_filter
-from app.core.network_utils import is_ip_address, is_local_address, local_ipv4_addresses
+from app.core.network_utils import (
+    LocalAddressInfo,
+    _is_virtual_adapter,
+    is_ip_address,
+    is_local_address,
+    local_address_infos,
+    local_ipv4_addresses,
+)
 from app.core.traffic_logger import TrafficLogger
 
 
@@ -111,6 +118,49 @@ class NetworkUtilsTests(unittest.TestCase):
             "app.core.network_utils.socket.getaddrinfo", side_effect=socket.gaierror
         ):
             self.assertEqual(local_ipv4_addresses(), [])
+
+    def test_local_address_infos_prefers_default_route_and_keeps_adapter_details(self) -> None:
+        raw = [
+            LocalAddressInfo(
+                "192.168.181.1", "VMware Network Adapter VMnet1",
+                "VMware Virtual Ethernet Adapter for VMnet1", "已连接", is_virtual=True,
+            ),
+            LocalAddressInfo("192.168.1.101", "WLAN", "Intel Wi-Fi 6", "已连接"),
+            LocalAddressInfo("192.168.10.5", "以太网", "Realtek PCIe", "已断开", is_up=False),
+        ]
+        with patch("app.core.network_utils._default_route_ipv4", return_value="192.168.1.101"), patch(
+            "app.core.network_utils._windows_adapter_infos", return_value=raw
+        ), patch("app.core.network_utils.sys.platform", "win32"):
+            infos = local_address_infos()
+        self.assertEqual([info.address for info in infos], ["192.168.1.101", "192.168.10.5", "192.168.181.1"])
+        self.assertTrue(infos[0].is_primary)
+        self.assertEqual(infos[0].adapter, "WLAN")
+        self.assertTrue(infos[-1].is_virtual)
+
+    def test_local_address_infos_adds_default_route_when_adapter_list_misses_it(self) -> None:
+        raw = [LocalAddressInfo("10.0.0.5", "以太网", "Realtek", "已连接")]
+        with patch("app.core.network_utils._default_route_ipv4", return_value="192.168.1.101"), patch(
+            "app.core.network_utils._windows_adapter_infos", return_value=raw
+        ), patch("app.core.network_utils.sys.platform", "win32"):
+            infos = local_address_infos()
+        self.assertEqual([info.address for info in infos], ["192.168.1.101", "10.0.0.5"])
+        self.assertEqual(infos[0].adapter, "当前网络")
+        self.assertTrue(infos[0].is_primary)
+
+    def test_local_address_infos_falls_back_without_windows_api(self) -> None:
+        with patch("app.core.network_utils._default_route_ipv4", return_value="192.168.1.20"), patch(
+            "app.core.network_utils._windows_adapter_infos", return_value=[]
+        ), patch("app.core.network_utils.local_ipv4_addresses", return_value=["192.168.1.20", "10.0.0.5"]):
+            infos = local_address_infos()
+        self.assertEqual([info.address for info in infos], ["192.168.1.20", "10.0.0.5"])
+        self.assertTrue(infos[0].is_primary)
+
+    def test_virtual_adapter_detection(self) -> None:
+        self.assertTrue(_is_virtual_adapter("vEthernet (Default Switch)", "Hyper-V Virtual Ethernet Adapter", 6))
+        self.assertTrue(_is_virtual_adapter("VMware Network Adapter VMnet8", "VMware Virtual Ethernet Adapter", 6))
+        self.assertTrue(_is_virtual_adapter("本地连接* 10", "Microsoft Wi-Fi Direct Virtual Adapter", 71))
+        self.assertFalse(_is_virtual_adapter("WLAN", "Intel(R) Wi-Fi 6 AX201 160MHz", 71))
+        self.assertFalse(_is_virtual_adapter("以太网", "Realtek PCIe GbE Family Controller", 6))
 
 
 class TrafficLoggerTests(unittest.TestCase):

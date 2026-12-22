@@ -313,6 +313,25 @@ class UdpTests(unittest.IsolatedAsyncioTestCase):
             transport.close()
             await worker._disconnect()
 
+    async def test_enables_broadcast_for_broadcast_target(self) -> None:
+        worker, events = new_worker()
+        await worker._connect({
+            "protocol": "udp", "host": "0.0.0.0", "port": 0,
+            "target_host": "255.255.255.255", "target_port": 37020,
+        })
+        try:
+            sock = worker._session._transport.get_extra_info("socket")
+            self.assertEqual(sock.getsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST), 1)
+            await worker._write("", b"discover")
+            self.assertEqual(
+                events["writes"],
+                [("255.255.255.255:37020", True, "已发送 8 字节", b"discover")],
+            )
+            await asyncio.sleep(0.1)
+            self.assertEqual(events["errors"], [])
+        finally:
+            await worker._disconnect()
+
     async def test_reports_bind_failure(self) -> None:
         blocker = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         blocker.bind(("127.0.0.1", 0))

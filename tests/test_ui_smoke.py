@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QVBoxLayout, QW
 from app.ble.models import CharacteristicInfo, DeviceInfo, ServiceInfo
 from app.ble.radio import RADIO_HINTS, RADIO_MISSING, RADIO_OFF, RADIO_ON, RadioWatcher
 from app.config import resource_dir
+from app.core.network_utils import LocalAddressInfo
 from app.core.settings_store import SettingsStore
 from app.core.traffic_logger import TrafficLogger
 from app.ui.main_window import BLUETOOTH_SETTINGS_URL, MainWindow, ROLE_ADDRESS
@@ -802,6 +803,54 @@ class MainWindowSmokeTests(unittest.TestCase):
             self.assertEqual(card.findChild(QLabel, "deviceAddress").text(), "UDP 对端")
             self.assertEqual(card.findChild(QLabel, "deviceSignal").text(), "UDP")
             self.assertEqual(window.device_count.text(), "1 个")
+        finally:
+            window.close()
+            self.app.processEvents()
+
+    def test_local_ip_ui_prioritizes_primary_and_hides_virtual_adapters(self) -> None:
+        window = MainWindow()
+        try:
+            self._wait_for_network(window)
+            infos = [
+                LocalAddressInfo(
+                    "192.168.181.1", "VMware Network Adapter VMnet1",
+                    "VMware Virtual Ethernet Adapter for VMnet1", "已连接", is_virtual=True,
+                ),
+                LocalAddressInfo(
+                    "192.168.1.101", "WLAN", "Intel(R) Wi-Fi 6 AX201 160MHz", "已连接",
+                    is_primary=True,
+                ),
+                LocalAddressInfo("192.168.10.5", "以太网", "Realtek PCIe GbE Family Controller", "已断开", is_up=False),
+            ]
+            window._on_local_addresses(infos)
+            self.assertIn("本机 IP：192.168.1.101（WLAN · 已连接）", window.local_ip_label.text())
+            self.assertNotIn("192.168.10.5", window.local_ip_label.text())
+            self.assertIn("192.168.181.1", window.local_ip_label.toolTip())
+            self.assertIn("VMware", window.local_ip_label.toolTip())
+
+            for combo in (window.listen_address_input, window.udp_bind_address_input):
+                texts = self._items(combo)
+                self.assertEqual(texts, ["0.0.0.0", "WLAN · 192.168.1.101 · 已连接 · 当前"])
+                self.assertEqual(combo.currentText(), "0.0.0.0")
+                self.assertIn("全部网卡", combo.itemData(0, Qt.ToolTipRole))
+                self.assertIn("Intel(R) Wi-Fi 6", combo.itemData(1, Qt.ToolTipRole))
+            self.assertEqual(window._bind_address(window.listen_address_input, "监听地址"), "0.0.0.0")
+
+            # 选中带网卡名称的条目时，实际绑定地址仍然是纯 IP
+            window.listen_address_input.setCurrentIndex(1)
+            self.assertEqual(window._bind_address(window.listen_address_input, "监听地址"), "192.168.1.101")
+
+            # 勾选“显示全部网卡”后出现虚拟网卡和已断开的网卡，当前选择保持不变
+            window.show_all_adapters_toggle.setChecked(True)
+            texts = self._items(window.listen_address_input)
+            self.assertEqual(len(texts), 4)
+            self.assertTrue(any("VMware" in text and "虚拟" in text for text in texts))
+            self.assertTrue(any("以太网" in text and "已断开" in text for text in texts))
+            self.assertEqual(window._bind_address(window.listen_address_input, "监听地址"), "192.168.1.101")
+
+            window.show_all_adapters_toggle.setChecked(False)
+            self.assertEqual(self._items(window.listen_address_input), ["0.0.0.0", "WLAN · 192.168.1.101 · 已连接 · 当前"])
+            self.assertEqual(window._bind_address(window.listen_address_input, "监听地址"), "192.168.1.101")
         finally:
             window.close()
             self.app.processEvents()

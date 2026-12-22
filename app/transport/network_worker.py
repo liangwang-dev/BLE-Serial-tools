@@ -11,7 +11,7 @@ from PySide6.QtCore import Signal
 
 from app.ble.models import DeviceInfo
 from app.config import CONNECT_TIMEOUT, WRITE_TIMEOUT
-from app.core.network_utils import is_ip_address, local_ipv4_addresses
+from app.core.network_utils import is_ip_address, local_address_infos
 from app.core.traffic_logger import LOG_ERROR_PREFIX, TrafficLogger
 from app.transport.base import TransportWorker
 
@@ -155,7 +155,7 @@ class NetworkWorker(TransportWorker):
             self.devices_updated.emit([])
 
     async def _query_local_addresses(self) -> None:
-        addresses = await asyncio.get_running_loop().run_in_executor(None, local_ipv4_addresses)
+        addresses = await asyncio.get_running_loop().run_in_executor(None, local_address_infos)
         self.local_addresses.emit(addresses)
 
     async def _write(self, target: str, data: bytes) -> None:
@@ -400,6 +400,10 @@ class _UdpSession(_Session):
         self._transport, _ = await loop.create_datagram_endpoint(
             lambda: _UdpProtocol(self._worker, self), local_addr=(bind_host, bind_port)
         )
+        # 允许向 255.255.255.255 及子网广播地址发送，用于局域网内的设备广播探测
+        sock = self._transport.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         self.address = _peer_key(self._transport.get_extra_info("sockname")) or f"{bind_host}:{bind_port}"
         target_host = str(options.get("target_host", "")).strip()
         self._target = (target_host, int(options["target_port"])) if target_host else None

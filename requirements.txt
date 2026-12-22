@@ -2,5 +2,5 @@ PySide6>=6.7,<7
 bleak>=1.1,<2
 pyserial>=3.5,<4
 PyInstaller>=6.10,<7
-# 读取电脑蓝牙开关的状态（bleak 在 Windows 上依赖的同一套系统接口）
+# Radio power state on Windows (same system API used by bleak)
 winrt-Windows.Devices.Radios>=3.1; platform_system == "Windows"

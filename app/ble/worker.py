@@ -7,18 +7,37 @@ from concurrent.futures import Future
 
 from bleak import BleakClient, BleakScanner
 from bleak.backends.characteristic import BleakGATTCharacteristic
+from bleak.exc import BleakDeviceNotFoundError, BleakError
+from PySide6.QtCore import Signal
 
 from app.ble.models import CharacteristicInfo, DescriptorInfo, DeviceInfo, ServiceInfo
+from app.ble.radio import RADIO_HINTS, RADIO_OFF, RadioWatcher, is_bluetooth_unavailable
 from app.config import SCAN_TIMEOUT
 from app.core.traffic_logger import LOG_ERROR_PREFIX, TrafficLogger
 from app.transport.base import TransportWorker
 
 
+def _describe_scan_error(exc: Exception) -> str:
+    # 读不到射频状态（例如安装时缺少组件）时，只能从 bleak 的报错里认出“电脑蓝牙没开”
+    if isinstance(exc, BleakError) and "Is Bluetooth turned on" in str(exc):
+        return RADIO_HINTS[RADIO_OFF]
+    return str(exc)
+
+
+def _describe_connect_error(exc: Exception, address: str) -> str:
+    # 电脑蓝牙没开时，bleak 也只会报“找不到这个地址”
+    if isinstance(exc, BleakDeviceNotFoundError):
+        return f"找不到设备 {address}，请确认电脑蓝牙已开启、设备在附近且处于可连接状态"
+    return str(exc)
+
+
 class BleWorker(TransportWorker):
+    radio_state = Signal(str)       # on / off / disabled / missing / unknown，见 app.ble.radio
 
     def __init__(self, traffic_logger: TrafficLogger) -> None:
         super().__init__()
         self._logger = traffic_logger
+        self._radio = RadioWatcher(self._request_radio_refresh)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_event: asyncio.Event | None = None
         self._client: BleakClient | None = None
@@ -30,9 +49,13 @@ class BleWorker(TransportWorker):
 
     def run(self) -> None:
         async def main() -> None:
-            self._loop = asyncio.get_running_loop()
             self._stop_event = asyncio.Event()
+            self._loop = asyncio.get_running_loop()
+            # stop() 可能先于事件循环启动被调用，那时没有事件可唤醒，需要在这里补上
+            if self._stopping:
+                self._stop_event.set()
             self.ready.emit()
+            self._request_radio_refresh()
             await self._stop_event.wait()
             if self._scan_task and not self._scan_task.done():
                 self._scan_task.cancel()
@@ -43,6 +66,8 @@ class BleWorker(TransportWorker):
         try:
             asyncio.run(main())
         finally:
+            # 事件循环结束前解除系统的开关监听，否则程序退出后系统仍可能回调进来
+            self._radio.close()
             self._loop = None
 
     def stop(self) -> None:
@@ -97,10 +122,30 @@ class BleWorker(TransportWorker):
         task.add_done_callback(self._tasks.discard)
         return task
 
+    def _request_radio_refresh(self) -> None:
+        # RadioWatcher 的回调，可能来自系统线程；_submit 会把读取排到自己的事件循环上
+        self._submit(self._refresh_radio_state())
+
+    async def _refresh_radio_state(self) -> None:
+        self.radio_state.emit(await self._radio.state())
+
+    async def _ensure_radio_available(self, action: str) -> bool:
+        """电脑蓝牙不可用时直接提示并返回 False，不去等一次注定失败的扫描或连接。"""
+        state = await self._radio.state()
+        self.radio_state.emit(state)
+        if not is_bluetooth_unavailable(state):
+            return True
+        self.error.emit(f"无法{action}：{RADIO_HINTS[state]}")
+        return False
+
     async def _scan(self) -> None:
         devices: OrderedDict[str, DeviceInfo] = OrderedDict()
         self.scanning_changed.emit(True)
+        scanned = False
         try:
+            scanned = await self._ensure_radio_available("扫描")
+            if not scanned:
+                return
             def on_device(device, advertisement_data) -> None:
                 info = self._device_info(device, advertisement_data)
                 devices[device.address] = info
@@ -114,10 +159,12 @@ class BleWorker(TransportWorker):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.error.emit(f"扫描失败：{exc}")
+            self.error.emit(f"扫描失败：{_describe_scan_error(exc)}")
         finally:
             self.scanning_changed.emit(False)
-            self.scan_finished.emit()
+            # 被拦下的那一次没有真正扫描，不算“扫描完成”，否则界面会提示未发现设备
+            if scanned:
+                self.scan_finished.emit()
 
     async def _connect(self, address: str) -> None:
         async with self._connection_lock:
@@ -128,6 +175,8 @@ class BleWorker(TransportWorker):
             client = None
             services = []
             try:
+                if not await self._ensure_radio_available("连接"):
+                    return
                 client = BleakClient(address, disconnected_callback=self._disconnected_callback)
                 self._client = client
                 await client.connect()
@@ -141,7 +190,7 @@ class BleWorker(TransportWorker):
                 raise
             except Exception as exc:
                 await self._disconnect_locked()
-                self.error.emit(f"连接失败：{exc}")
+                self.error.emit(f"连接失败：{_describe_connect_error(exc, address)}")
             finally:
                 self.connection_busy.emit(False)
         if client is not None and self._client is client and not self._stopping:

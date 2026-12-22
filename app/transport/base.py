@@ -48,6 +48,7 @@ class WorkerThread(QThread):
     def __init__(self, worker: TransportWorker) -> None:
         super().__init__()
         self._worker = worker
+        self.setObjectName(type(worker).__name__)
 
     def run(self) -> None:
         self._worker.run()

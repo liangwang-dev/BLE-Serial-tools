@@ -5,8 +5,10 @@ from pathlib import Path
 
 
 APP_NAME = "Link Studio"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 SCAN_TIMEOUT = 8.0
+CONNECT_TIMEOUT = 3.0
+WRITE_TIMEOUT = 5.0
 
 
 def application_dir() -> Path:
